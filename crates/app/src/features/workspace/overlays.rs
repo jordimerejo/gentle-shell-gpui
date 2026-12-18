@@ -202,6 +202,12 @@ impl Workspace {
             self.open_tower(window, cx);
             return;
         }
+        // Profiles from the palette keeps its fallback active-session/cwd
+        // semantics, never treating the active session as a composer origin.
+        if matches!(action, PaletteAction::Screen(Screen::Profiles)) {
+            self.open_profiles(window, cx);
+            return;
+        }
         let needs_agent = matches!(
             action,
             PaletteAction::Agents | PaletteAction::Command(_) | PaletteAction::Screen(_)
@@ -849,7 +855,7 @@ impl Workspace {
             Screen::Agents => self.open_agents_window(AgentsTab::Agents, session, cx),
             // Background jobs are the Jobs tab of the Agents window.
             Screen::Jobs => self.open_agents_window(AgentsTab::Jobs, session, cx),
-            Screen::Profiles => self.open_profiles(window, cx),
+            Screen::Profiles => self.open_profiles_for(session, window, cx),
             Screen::Palette => {
                 self.close_overlay(window, cx);
                 self.open_palette(Category::Commands, window, cx);
@@ -1096,10 +1102,34 @@ impl Workspace {
     }
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_active_session(window, cx);
-        let cwd = self.active_cwd(cx);
-        let models = self
-            .active_session()
+        self.open_profiles_for(None, window, cx);
+    }
+
+    /// Profiles for `origin`, the session a pane's composer came from, in its
+    /// folder and with its models. Without one, the active agent fallback
+    /// keeps its folder on the focused pane (a terminal's cwd included).
+    fn open_profiles_for(
+        &mut self,
+        origin: Option<Entity<SessionView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = match origin.clone() {
+            Some(origin) => Some(origin),
+            None => {
+                self.start_active_session(window, cx);
+                self.active_session()
+            }
+        };
+        if let Some(session) = &session {
+            session.update(cx, |session, cx| session.ensure_started(window, cx));
+        }
+        let cwd = match &origin {
+            Some(origin) => origin.read(cx).cwd().clone(),
+            None => self.active_cwd(cx),
+        };
+        let models = session
+            .as_ref()
             .map(|t| t.read(cx).model_choices())
             .unwrap_or_default()
             .into_iter()
@@ -1110,15 +1140,14 @@ impl Workspace {
                 reasoning,
             })
             .collect();
-        let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
-            let tab = this.active_session();
+        let subscription = cx.subscribe_in(&view, window, move |this, _, event: &ProfilesEvent, window, cx| {
+            let tab = origin.clone().or_else(|| this.active_session());
             match event {
                 ProfilesEvent::Close => this.close_overlay(window, cx),
                 ProfilesEvent::Changed => {}
                 // The tab's machine's Sign in, or this computer's.
-                ProfilesEvent::SignIn => this.open_providers(window, cx),
+                ProfilesEvent::SignIn => this.open_providers_for(origin.as_ref(), window, cx),
                 ProfilesEvent::RunCommand(text) => {
                     if let Some(tab) = tab {
                         let text = text.clone();
@@ -1388,6 +1417,31 @@ impl Workspace {
         }
     }
 
+    /// The Sign in screen for `session`, or the active agent's without one.
+    fn open_providers_for(
+        &mut self,
+        session: Option<&Entity<SessionView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = session else {
+            return self.open_providers(window, cx);
+        };
+        match Self::machine_of(session, cx) {
+            Some(machine) => {
+                let view = cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx));
+                self.attach_providers(view, window, cx);
+            }
+            None => {
+                let agent = session.read(cx);
+                let cwd = agent.cwd().clone();
+                let backend = agent.credential_backend();
+                let view = cx.new(|cx| ProvidersView::for_manage(cwd, backend, window, cx));
+                self.attach_providers(view, window, cx);
+            }
+        }
+    }
+
     /// This computer's Sign in screen.
     fn open_providers_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.active_cwd(cx);
@@ -1395,11 +1449,13 @@ impl Workspace {
         self.attach_providers(view, window, cx);
     }
 
-    /// The other machine the active agent runs on, when it follows one of
-    /// its sessions: its credentials are that machine's. This machine's own
+    /// The other machine `session` runs on, when it follows one of its
+    /// sessions: its credentials are that machine's. This machine's own
     /// server's sessions use this computer's.
-    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
-        let session = self.active_session()?;
+    fn machine_of(
+        session: &Entity<SessionView>,
+        cx: &App,
+    ) -> Option<crate::features::providers::OnMachine> {
         let at = session.read(cx).remote_session()?;
         (at.machine != gentle_core::remote_machines::THIS_MACHINE).then(|| {
             crate::features::providers::OnMachine {
@@ -1407,6 +1463,14 @@ impl Workspace {
                 name: at.machine_name.clone(),
             }
         })
+    }
+
+    /// The other machine the active agent runs on, when it follows one of
+    /// its sessions: its credentials are that machine's. This machine's own
+    /// server's sessions use this computer's.
+    fn active_machine(&self, cx: &App) -> Option<crate::features::providers::OnMachine> {
+        let session = self.active_session()?;
+        Self::machine_of(&session, cx)
     }
 
     fn attach_providers(
@@ -2017,6 +2081,251 @@ mod tests {
                 "no connection was taken"
             );
             assert!(cx.debug_bounds("providers-machine-terminal").is_some());
+        }
+
+        /// The palette's Profiles commands still target the focused pane's
+        /// session when a split has another one beside it.
+        #[gpui_kit::test]
+        fn palette_profiles_uses_the_focused_panes_session(cx: &mut TestAppContext) {
+            if crate::features::workspace::isolate_test_homes(
+                "features::workspace::overlays::tests::sign_in_on_a_machine::palette_profiles_uses_the_focused_panes_session",
+            ) {
+                return;
+            }
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "palette-profiles", hello);
+            let local_dir = dir.0.join("local-project");
+            std::fs::create_dir_all(&local_dir).unwrap();
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let remote = ws.focused_pane().unwrap();
+                    let local = ws.new_agent_pane(local_dir.clone(), None, None, false, window, cx);
+                    ws.split_built_pane(
+                        remote,
+                        local,
+                        crate::shared::pane::SplitAxis::Horizontal,
+                        true,
+                        window,
+                        cx,
+                    );
+                    ws.focus_pane(local, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            for action in [
+                PaletteAction::Profiles,
+                PaletteAction::Screen(Screen::Profiles),
+            ] {
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.run_palette_action(action, window, cx))
+                });
+                cx.run_until_parked();
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_secs(16));
+                cx.run_until_parked();
+                let (error, expected) = workspace.read_with(&cx, |ws, cx| {
+                    let error = match &ws.overlay {
+                        Some((Overlay::Profiles(view), _)) => {
+                            view.read(cx).error().map(str::to_string)
+                        }
+                        _ => panic!("Profiles isn't shown"),
+                    };
+                    (
+                        error,
+                        crate::shared::language::text(cx, "profiles.error.not_reported"),
+                    )
+                });
+                assert_eq!(
+                    error.as_deref(),
+                    Some(expected.as_str()),
+                    "the palette targets the focused local pane"
+                );
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                });
+                cx.run_until_parked();
+            }
+        }
+
+        /// A terminal's own folder is the fallback Profiles cwd, not the
+        /// sibling fallback agent's folder, for both palette Profiles commands.
+        #[gpui_kit::test]
+        fn palette_profiles_keep_the_focused_terminals_cwd(cx: &mut TestAppContext) {
+            if crate::features::workspace::isolate_test_homes(
+                "features::workspace::overlays::tests::sign_in_on_a_machine::palette_profiles_keep_the_focused_terminals_cwd",
+            ) {
+                return;
+            }
+            cx.executor().allow_parking();
+            let dir = Scratch(std::env::temp_dir().join(format!(
+                "gentle-profiles-terminal-cwd-{}",
+                std::process::id()
+            )));
+            let terminal_dir = dir.0.join("terminal-project");
+            std::fs::create_dir_all(terminal_dir.join(".agents")).unwrap();
+            std::fs::write(
+                terminal_dir.join(".agents/only-terminal.md"),
+                "---\nname: only-terminal\n---\n",
+            )
+            .unwrap();
+            // Missing folder: the fallback agent never launches and uses the
+            // direct-files Profiles path.
+            let agent_dir = dir.0.join("agent-project");
+            let (workspace, mut cx) =
+                drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let agent = ws.new_agent_pane(agent_dir.clone(), None, None, false, window, cx);
+                    ws.push_pane_tab(agent, window, cx);
+                    let terminal = ws
+                        .new_factory_pane(
+                            super::super::PaneKind::Terminal,
+                            terminal_dir.clone(),
+                            window,
+                            cx,
+                        )
+                        .expect("terminal pane");
+                    ws.split_built_pane(
+                        agent,
+                        terminal,
+                        crate::shared::pane::SplitAxis::Horizontal,
+                        false,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(ws.focused_pane(), Some(terminal));
+                    assert_eq!(ws.active_cwd(cx), terminal_dir);
+                    assert!(ws.active_session().is_some(), "fallback agent");
+                });
+            });
+            cx.run_until_parked();
+            for action in [
+                PaletteAction::Profiles,
+                PaletteAction::Screen(Screen::Profiles),
+            ] {
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.run_palette_action(action, window, cx))
+                });
+                cx.run_until_parked();
+                let profiles = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                    Some((Overlay::Profiles(view), _)) => view.clone(),
+                    _ => panic!("Profiles isn't shown"),
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while profiles.read_with(&cx, |view, _| view.listed().1.is_none()) {
+                    assert!(Instant::now() < deadline, "Profiles never loaded its store");
+                    std::thread::sleep(Duration::from_millis(5));
+                    cx.run_until_parked();
+                }
+                cx.simulate_accessibility_activation();
+                cx.run_until_parked();
+                super::draw(&mut cx);
+                let tree = cx
+                    .update(|window, _| window.debug_a11y_tree_json())
+                    .expect("an accessibility tree");
+                assert!(
+                    tree.contains("model-only-terminal"),
+                    "Profiles uses the focused terminal's cwd; tree: {tree}"
+                );
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                });
+                cx.run_until_parked();
+            }
+        }
+
+        /// Sign in from a fallback Profiles keeps the focused terminal's cwd
+        /// and the local sibling's machine.
+        #[gpui_kit::test]
+        fn palette_profiles_sign_in_keeps_the_terminals_cwd_for_a_local_sibling(
+            cx: &mut TestAppContext,
+        ) {
+            if crate::features::workspace::isolate_test_homes(
+                "features::workspace::overlays::tests::sign_in_on_a_machine::palette_profiles_sign_in_keeps_the_terminals_cwd_for_a_local_sibling",
+            ) {
+                return;
+            }
+            let dir = Scratch(std::env::temp_dir().join(format!(
+                "gentle-profiles-local-sign-in-{}",
+                std::process::id()
+            )));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let agent_dir = dir.0.join("agent-project");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            // A WSL share path makes the backend visible on Providers, so the
+            // test observes the cwd without this computer's accounts.
+            let terminal_dir =
+                std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\terminal-project");
+            let (workspace, mut cx) =
+                drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let agent = ws.new_agent_pane(agent_dir.clone(), None, None, false, window, cx);
+                    ws.push_pane_tab(agent, window, cx);
+                    let terminal = ws
+                        .new_factory_pane(
+                            super::super::PaneKind::Terminal,
+                            terminal_dir.clone(),
+                            window,
+                            cx,
+                        )
+                        .expect("terminal pane");
+                    ws.split_built_pane(
+                        agent,
+                        terminal,
+                        crate::shared::pane::SplitAxis::Horizontal,
+                        false,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(ws.focused_pane(), Some(terminal));
+                    assert_eq!(ws.active_cwd(cx), terminal_dir);
+                });
+            });
+            cx.run_until_parked();
+            for action in [
+                PaletteAction::Profiles,
+                PaletteAction::Screen(Screen::Profiles),
+            ] {
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.run_palette_action(action, window, cx))
+                });
+                cx.run_until_parked();
+                let profiles = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                    Some((Overlay::Profiles(view), _)) => view.clone(),
+                    _ => panic!("Profiles isn't shown"),
+                });
+                profiles.update(&mut cx, |view, cx| view.press_sign_in(cx));
+                cx.run_until_parked();
+                cx.simulate_accessibility_activation();
+                cx.run_until_parked();
+                super::draw(&mut cx);
+                let providers = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                    Some((Overlay::Providers(view), _)) => view.clone(),
+                    _ => panic!("Providers isn't shown"),
+                });
+                assert!(
+                    providers.read_with(&cx, |view, _| view.machine().is_none()),
+                    "the local sibling stays on this computer"
+                );
+                let tree = cx
+                    .update(|window, _| window.debug_a11y_tree_json())
+                    .expect("an accessibility tree");
+                assert!(
+                    tree.contains("providers-remote-login"),
+                    "Providers uses the focused terminal's cwd; tree: {tree}"
+                );
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                });
+                cx.run_until_parked();
+            }
         }
 
         /// Profiles' Sign in (an apply kept the session's model for want of

@@ -159,6 +159,7 @@ impl Render for ProvidersView {
                     d.child(
                         h_flex().child(
                             ActionButton::new("providers-remote-login")
+                                .debug_selector(|| "providers-remote-login".into())
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::SquareTerminal))

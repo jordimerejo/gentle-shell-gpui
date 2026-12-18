@@ -89,6 +89,17 @@ impl ProvidersView {
         Self::with_backend(cwd, backend, Mode::Manage, window, cx)
     }
 
+    /// The Manage screen for an agent fixed on `backend`, even if the saved
+    /// backend for newly opened agents has since changed.
+    pub(crate) fn for_manage(
+        cwd: PathBuf,
+        backend: Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_backend(cwd, backend, Mode::Manage, window, cx)
+    }
+
     /// The command uses the originating agent's backend, even if the saved
     /// backend for newly opened agents has since changed.
     pub(crate) fn for_command(
