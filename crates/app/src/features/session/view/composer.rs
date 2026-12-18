@@ -644,8 +644,14 @@ impl SessionView {
             language::text(cx, "session.composer.send").into()
         };
 
+        let width = self.pane_width.get();
+        let narrow = width < f32::from(rems(NARROW / 16.).to_pixels(rem_size));
+        // The activity line folds every extension status (and the legacy
+        // limit chips) into one chip below `TINY`.
+        let collapse = width < f32::from(rems(TINY / 16.).to_pixels(rem_size));
+
         let action_button = match style {
-            InputStyle::Bar => self.bar_action(stop_now, empty || !ready, send_tip, cx),
+            InputStyle::Bar => self.bar_action(stop_now, empty || !ready, send_tip, collapse, cx),
             InputStyle::Prompt => self.console_action(stop_now, empty || !ready, send_tip, cx),
             InputStyle::Soft => self.soft_action(stop_now, empty || !ready, send_tip, cx),
             _ if stop_now => Button::new("stop")
@@ -666,31 +672,31 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 .into_any_element(),
         };
-
-        let width = self.pane_width.get();
-        let narrow = width < f32::from(rems(NARROW / 16.).to_pixels(rem_size));
-        // The activity line folds every extension status (and the legacy
-        // limit chips) into one chip below `TINY`.
-        let collapse = width < f32::from(rems(TINY / 16.).to_pixels(rem_size));
         // When the legacy limit chips are on the activity line, the plan
         // chip has nothing to add: one number, never the same percent twice.
         let legacy_chips_shown = !collapse && !self.extension.rate_limits.is_empty();
-        let attach = Button::new("attach")
-            .ghost()
-            .xsmall()
-            .text_color(ui::muted())
-            // Soft opens with a +, as its round controls do.
-            .icon(Icon::new(if style == InputStyle::Soft {
-                IconName::Plus
-            } else {
-                IconName::Paperclip
-            }))
-            .tooltip(language::text(cx, "session.composer.attach_tooltip"))
-            .disabled(!ready)
-            .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
+        let attach = div()
+            .debug_selector(|| "composer-attach".into())
+            .flex_none()
+            .child(
+                Button::new("attach")
+                    .ghost()
+                    .xsmall()
+                    .text_color(ui::muted())
+                    // Soft opens with a +, as its round controls do.
+                    .icon(Icon::new(if style == InputStyle::Soft {
+                        IconName::Plus
+                    } else {
+                        IconName::Paperclip
+                    }))
+                    .tooltip(language::text(cx, "session.composer.attach_tooltip"))
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
+            );
         // The mic toggle beside send, only on a Shell with the voice domain.
         let voice = self.render_voice_button(cx);
-        // The model, effort and plan chips every style keeps together.
+        // The model, effort, profiles shortcut and plan chips every style keeps together.
+        let profiles_label = language::text(cx, "palette.commands.profiles");
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
@@ -698,6 +704,7 @@ impl SessionView {
             .items_center()
             .child(
                 div()
+                    .debug_selector(|| "composer-model-picker".into())
                     .min_w_0()
                     .flex_shrink(1.)
                     .overflow_hidden()
@@ -706,6 +713,25 @@ impl SessionView {
             .when(
                 self.models.current.as_ref().is_some_and(|m| m.reasoning),
                 |this| this.child(self.render_effort_picker(collapse, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "composer-profiles-button".into())
+                    .flex_none()
+                    .child(
+                        Button::new("profiles")
+                            .ghost()
+                            .xsmall()
+                            .text_color(ui::muted())
+                            .icon(Icon::new(IconName::Route))
+                            .tooltip(profiles_label.clone())
+                            .when(!narrow, |button| button.label(profiles_label))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(crate::features::session::SessionEvent::OpenScreen(
+                                    gentle_core::commands::Screen::Profiles,
+                                ));
+                            })),
+                    ),
             )
             .when(
                 crate::features::session::todo_style::style(cx)
@@ -756,6 +782,7 @@ impl SessionView {
                     })
             });
         let action = div()
+            .debug_selector(|| "composer-action".into())
             .relative()
             .flex_shrink_0()
             .child(action_button)
@@ -863,13 +890,16 @@ impl SessionView {
                         .text_size(ui::code_rems(12.))
                         .text_color(ui::faint())
                         .overflow_hidden()
-                        .child(
-                            segment(div())
-                                .rounded_bl_xl()
-                                .bg(ui::accent().opacity(0.16))
-                                .text_color(ui::accent())
-                                .child("❀"),
-                        )
+                        .when(!collapse, |this| {
+                            this.child(
+                                segment(div())
+                                    .debug_selector(|| "composer-prompt-glyph".into())
+                                    .rounded_bl_xl()
+                                    .bg(ui::accent().opacity(0.16))
+                                    .text_color(ui::accent())
+                                    .child("❀"),
+                            )
+                        })
                         .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
                         .child(segment(div()).px_1().child(attach))
                         .child(spacer())
@@ -1026,13 +1056,14 @@ impl SessionView {
         (main.into_any_element(), strip)
     }
 
-    /// Spine's keys: Stop as a framed button that names its key, send as a
-    /// small ↵ keycap.
+    /// Spine's keys: Stop as a framed button that names its key (compact to
+    /// its stop square below `TINY`), send as a small ↵ keycap.
     fn bar_action(
         &self,
         stop: bool,
         blocked: bool,
         send_tip: SharedString,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if stop {
@@ -1042,8 +1073,8 @@ impl SessionView {
                 .role(Role::Button)
                 .aria_label(stop_word.clone())
                 .h(rems(28. / 16.))
-                .px_2p5()
-                .gap_1p5()
+                .when(compact, |d| d.w(rems(28. / 16.)).justify_center())
+                .when(!compact, |d| d.px_2p5().gap_1p5())
                 .rounded_md()
                 .bg(ui::surface())
                 .border_1()
@@ -1058,20 +1089,23 @@ impl SessionView {
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(div().size(rems(8. / 16.)).rounded_sm().bg(ui::fg()))
-                .child(
-                    div()
-                        .text_size(rems(12. / 16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg())
-                        .child(stop_word),
-                )
-                .child(
-                    div()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(11.))
-                        .text_color(ui::faint())
-                        .child("esc"),
-                )
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "composer-stop-label".into())
+                            .text_size(rems(12. / 16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .child(stop_word),
+                    )
+                    .child(
+                        div()
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(11.))
+                            .text_color(ui::faint())
+                            .child("esc"),
+                    )
+                })
                 .test_support()
                 .into_any_element();
         }

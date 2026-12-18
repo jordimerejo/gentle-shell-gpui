@@ -2083,6 +2083,151 @@ mod tests {
             assert!(cx.debug_bounds("providers-machine-terminal").is_some());
         }
 
+        /// Opening Profiles from a split pane's composer keeps that pane's
+        /// session, not the focused sibling's, for both a remote and a local
+        /// tab.
+        #[gpui_kit::test]
+        fn profiles_from_a_sibling_composer_uses_its_panes_session(cx: &mut TestAppContext) {
+            if crate::features::workspace::isolate_test_homes(
+                "features::workspace::overlays::tests::sign_in_on_a_machine::profiles_from_a_sibling_composer_uses_its_panes_session",
+            ) {
+                return;
+            }
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, fingerprint) = studio(cx, "profiles-origin", hello);
+            let local_dir = dir.0.join("local-project");
+            std::fs::create_dir_all(&local_dir).unwrap();
+            cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    let remote = ws.focused_pane().unwrap();
+                    let local = ws.new_agent_pane(local_dir.clone(), None, None, false, window, cx);
+                    // The local pane comes first, and the remote one second:
+                    // `debug_bounds` keeps the last rendered selector, so the
+                    // click lands on the sibling remote composer.
+                    ws.split_built_pane(
+                        remote,
+                        local,
+                        crate::shared::pane::SplitAxis::Horizontal,
+                        true,
+                        window,
+                        cx,
+                    );
+                    assert_ne!(ws.focused_pane(), Some(remote), "remote is the sibling");
+                });
+            });
+            cx.run_until_parked();
+            super::draw(&mut cx);
+            let (remote, local) = workspace.read_with(&cx, |ws, cx| {
+                let remote = ws
+                    .panes
+                    .iter()
+                    .find(|(_, pane)| {
+                        pane.session
+                            .as_ref()
+                            .is_some_and(|session| session.read(cx).is_remote())
+                    })
+                    .map(|(id, _)| *id)
+                    .expect("remote pane");
+                let local = ws
+                    .panes
+                    .iter()
+                    .find(|(_, pane)| pane.cwd == local_dir)
+                    .map(|(id, _)| *id)
+                    .expect("local pane");
+                (remote, local)
+            });
+
+            let sibling = cx
+                .debug_bounds("workspace-sibling-pane")
+                .expect("sibling pane drawn");
+            let button = cx
+                .debug_bounds("composer-profiles-button")
+                .expect("profiles button drawn");
+            assert!(
+                sibling.contains(&button.center()),
+                "clicking the sibling remote pane's composer"
+            );
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(16));
+            cx.run_until_parked();
+            let profiles = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                Some((Overlay::Profiles(view), _)) => view.clone(),
+                _ => panic!("Profiles isn't shown"),
+            });
+            let error = profiles.read_with(&cx, |view, _| view.error().map(str::to_string));
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("studio")),
+                "Profiles names the remote origin machine, not the local sibling: {error:?}"
+            );
+            // Actions the screen emits also belong to its origin session.
+            profiles.update(&mut cx, |view, cx| view.press_sign_in(cx));
+            cx.run_until_parked();
+            sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                assert_eq!(view.machine(), Some(fingerprint.as_str()));
+            });
+
+            // Swap the panes so the local one is the second (sibling) pane
+            // and the remote one holds focus, then open Profiles from there.
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.close_overlay(window, cx);
+                    ws.swap_panes(local, remote, cx);
+                    ws.focus_pane(remote, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            super::draw(&mut cx);
+            let sibling = cx
+                .debug_bounds("workspace-sibling-pane")
+                .expect("sibling pane drawn");
+            let button = cx
+                .debug_bounds("composer-profiles-button")
+                .expect("profiles button drawn");
+            assert!(
+                sibling.contains(&button.center()),
+                "clicking the sibling local pane's composer"
+            );
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(16));
+            cx.run_until_parked();
+            let profiles = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                Some((Overlay::Profiles(view), _)) => view.clone(),
+                _ => panic!("Profiles isn't shown"),
+            });
+            let error = profiles.read_with(&cx, |view, _| view.error().map(str::to_string));
+            let expected = workspace.read_with(&cx, |_, cx| {
+                crate::shared::language::text(cx, "profiles.error.not_reported")
+            });
+            assert_eq!(
+                error.as_deref(),
+                Some(expected.as_str()),
+                "Profiles targets the local origin tab, not the remote sibling"
+            );
+            assert_eq!(
+                workspace.read_with(&cx, |ws, _| ws.focused_pane()),
+                Some(remote),
+                "opening Profiles keeps the sibling focus"
+            );
+            profiles.update(&mut cx, |view, cx| view.press_sign_in(cx));
+            cx.run_until_parked();
+            sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                assert_eq!(
+                    view.machine(),
+                    None,
+                    "local Sign in stays on this computer, not the remote sibling"
+                );
+            });
+        }
+
         /// The palette's Profiles commands still target the focused pane's
         /// session when a split has another one beside it.
         #[gpui_kit::test]
