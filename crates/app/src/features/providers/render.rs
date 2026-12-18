@@ -123,8 +123,8 @@ impl Render for ProvidersView {
                     ),
                 )
                 .into_any_element()
-        } else if let Some((cwd, label)) = &self.remote {
-            let (cwd, label) = (cwd.clone(), label.clone());
+        } else if let Some((cwd, label, backend)) = &self.remote {
+            let (cwd, label, backend) = (cwd.clone(), label.clone(), backend.clone());
             let command = if self.mode == Mode::Logout {
                 "/logout"
             } else {
@@ -153,8 +153,8 @@ impl Render for ProvidersView {
             v_flex()
                 .gap_3()
                 .child(notice(IconName::SquareTerminal, ui::accent(), message))
-                // The existing terminal launcher uses the current saved backend.
-                // A slash command may concern an older, differently bound agent.
+                // Opens the terminal on this screen's backend, not the one saved
+                // for newly opened agents.
                 .when(self.mode == Mode::Manage, |d| {
                     d.child(
                         h_flex().child(
@@ -168,6 +168,7 @@ impl Render for ProvidersView {
                                     cx.emit(ProvidersEvent::Terminal(
                                         cwd.clone(),
                                         "gentle-shell".to_string(),
+                                        backend.clone(),
                                     ))
                                 })),
                         ),

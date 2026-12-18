@@ -27,6 +27,26 @@ pub fn repo_root(path: &std::path::Path) -> PathBuf {
         .map_or_else(|| dir.to_path_buf(), |top| top.to_path_buf())
 }
 
+/// A terminal pane in `cwd` on `backend` when given, else on the folder's
+/// saved backend.
+pub(crate) fn terminal_pane(
+    cwd: PathBuf,
+    backend: Option<gentle_core::backend::Backend>,
+    window: &mut Window,
+    cx: &mut App,
+) -> PaneItem {
+    let view = cx.new(|cx| TerminalView::new_on_backend(cwd, backend, window, cx));
+    let focus = view.focus_handle(cx);
+    let title_view = view.clone();
+    PaneItem {
+        kind: PaneKind::Terminal,
+        view: view.into(),
+        focus,
+        title: Rc::new(move |cx: &App| title_view.read(cx).title()),
+        unsaved: None,
+    }
+}
+
 pub fn register(cx: &mut App) {
     crate::features::files::init(cx);
     let terminal: crate::shared::pane::PaneFactory =

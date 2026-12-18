@@ -487,6 +487,15 @@ pub fn terminal(cwd: &Path) -> Option<Vec<String>> {
     choice.terminal(&reach(&choice, cwd).ok()?)
 }
 
+/// The argv of a terminal in `cwd` on `choice`, not necessarily the backend
+/// saved for new tabs: an agent fixed on `choice` signs in there.
+pub fn terminal_on(choice: &Backend, cwd: &Path) -> Option<Vec<String>> {
+    if dirs::home_dir().as_deref() == Some(cwd) {
+        return choice.terminal("~");
+    }
+    choice.terminal(&reach(choice, cwd).ok()?)
+}
+
 /// Read a file of the saved backend, `path` as the backend sees it: through
 /// `\\wsl.localhost` for a WSL distro, with `cat` through a command.
 /// Blocking.

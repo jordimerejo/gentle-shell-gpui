@@ -555,6 +555,21 @@ impl TerminalView {
         Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
     }
 
+    /// A terminal in `cwd` on `backend` when given, even if new tabs would
+    /// default elsewhere; without one, on the folder's saved backend.
+    pub(crate) fn new_on_backend(
+        cwd: PathBuf,
+        backend: Option<gentle_core::backend::Backend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let backend = match backend {
+            Some(choice) => crate::features::backend::terminal_on(&choice, &cwd),
+            None => crate::features::backend::terminal(&cwd),
+        };
+        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
+    }
+
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {

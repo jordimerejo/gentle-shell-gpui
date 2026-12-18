@@ -23,8 +23,8 @@ pub enum ProvidersEvent {
     /// computer's (`None`), or those of the machine whose key it is.
     Changed(Option<String>),
     /// Agents run in a backend: sign in there, in a terminal in this folder
-    /// with this command typed (`gentle-shell`, then `/login`).
-    Terminal(PathBuf, String),
+    /// on that backend with this command typed (`gentle-shell`, then `/login`).
+    Terminal(PathBuf, String, Backend),
     /// The machine's server can't sign in there: a terminal there instead,
     /// to run `gentle-shell` and `/login` in.
     MachineTerminal(crate::features::remote::OpenTerminal),
@@ -71,8 +71,9 @@ pub struct ProvidersView {
     /// Enter, 1–9 and Esc land here.
     focus: FocusHandle,
     /// Where the folder's agents run, when not on this computer: they sign in
-    /// there (`/login` in a terminal), not with this computer's helper.
-    remote: Option<(PathBuf, String)>,
+    /// there (`/login` in a terminal on that backend), not with this
+    /// computer's helper.
+    remote: Option<(PathBuf, String, Backend)>,
     /// The other machine it signs in on, when the tab follows one of its
     /// sessions; with why it can't, when its server is from before that or
     /// it isn't connected.
@@ -148,7 +149,10 @@ impl ProvidersView {
         let mut this = Self::blank(mode, window, cx);
         match backend {
             Backend::Local => this.start(cwd, window, cx),
-            choice => this.remote = Some((cwd, choice.label())),
+            choice => {
+                let label = choice.label();
+                this.remote = Some((cwd, label, choice));
+            }
         }
         this
     }
