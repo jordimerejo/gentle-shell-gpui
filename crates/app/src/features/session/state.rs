@@ -1053,6 +1053,19 @@ pub(in crate::features::session) mod desktop {
             supervision.seed(session)
         }
 
+        /// Retry a cancel that waited for an unrelated request to free the
+        /// shared Desktop slot.
+        pub(in crate::features::session) fn supervision_pump_cancel(
+            &mut self,
+        ) -> supervision::Applied {
+            let Desktop {
+                session,
+                supervision,
+                ..
+            } = self;
+            supervision.pump_cancel(session)
+        }
+
         /// [`Self::supervision_apply_decoded`] for the raw request.
         #[cfg(test)]
         pub(in crate::features::session) fn supervision_apply(
@@ -1157,6 +1170,56 @@ pub(in crate::features::session) mod desktop {
             &mut self,
         ) -> subscription::Applied {
             self.subscription.refresh(&mut self.session)
+        }
+
+        /// Refresh without colliding with a pending request or a Shell that
+        /// does not offer the method; used by automatic triggers and the plan
+        /// card's refresh control.
+        pub(in crate::features::session) fn subscription_refresh_if_slot_free(
+            &mut self,
+        ) -> subscription::Applied {
+            self.subscription.refresh_if_slot_free(&mut self.session)
+        }
+
+        /// Whether a refresh is available (peer offers both methods and has
+        /// not refused one).
+        pub(in crate::features::session) fn subscription_can_refresh(&self) -> bool {
+            self.subscription.can_refresh()
+        }
+
+        /// Whether the one-shot seed already ran for this backend.
+        pub(in crate::features::session) fn subscription_seeded(&self) -> bool {
+            self.subscription.seeded()
+        }
+
+        /// Whether any Desktop request occupies the shared slot.
+        pub(in crate::features::session) fn subscription_slot_busy(&self) -> bool {
+            self.session.pending().is_some()
+        }
+
+        /// Whether an unrelated (non-subscription) request holds the slot.
+        pub(in crate::features::session) fn subscription_slot_unrelated_busy(&self) -> bool {
+            self.session.pending().is_some_and(|(_, method)| {
+                !matches!(
+                    method,
+                    DesktopMethod::GetSubscriptionUsage | DesktopMethod::RefreshSubscriptionUsage
+                )
+            })
+        }
+
+        /// Whether a subscription Get or Refresh currently holds the slot.
+        pub(in crate::features::session) fn subscription_request_busy(&self) -> bool {
+            self.session.pending().is_some_and(|(_, method)| {
+                matches!(
+                    method,
+                    DesktopMethod::GetSubscriptionUsage | DesktopMethod::RefreshSubscriptionUsage
+                )
+            })
+        }
+
+        /// Whether an advertised event already populated subscription providers.
+        pub(in crate::features::session) fn subscription_has_providers(&self) -> bool {
+            self.subscription.has_providers()
         }
 
         /// [`Self::subscription_apply_decoded`] for the raw request.
@@ -2380,6 +2443,8 @@ pub(in crate::features::session) mod desktop {
     /// lists are the primary source once seeded; the legacy `gentle-agents`
     /// widget and `details.gentleJobs` stay as the fallback for older Shells.
     pub(in crate::features::session) mod supervision {
+        use std::collections::VecDeque;
+
         use gpui_kit::App;
         use pi_rpc::desktop_rpc::{
             Capabilities, DesktopAgent, DesktopEvent, DesktopJob, DesktopMethod, DesktopRecord,
@@ -2500,6 +2565,9 @@ pub(in crate::features::session) mod desktop {
             jobs_unavailable: bool,
             /// The cancel request in flight, if any.
             pending_cancel: Option<CancelTarget>,
+            /// Cancels the user asked for while an unrelated request held the
+            /// shared Desktop slot, in request order.
+            deferred_cancels: VecDeque<CancelTarget>,
             /// Bumped per request, so an old timer cannot drop a newer one.
             generation: u64,
         }
@@ -2521,6 +2589,7 @@ pub(in crate::features::session) mod desktop {
                     subagents_unavailable: false,
                     jobs_unavailable: false,
                     pending_cancel: None,
+                    deferred_cancels: VecDeque::new(),
                     generation: 0,
                 }
             }
@@ -2587,6 +2656,9 @@ pub(in crate::features::session) mod desktop {
             ) -> Applied {
                 if session.pending().is_some() {
                     return Applied::default();
+                }
+                if !self.deferred_cancels.is_empty() {
+                    return self.pump_cancel(session);
                 }
                 if self.supports(DesktopMethod::ListSubagents)
                     && !self.subagents_fetched
@@ -2726,6 +2798,7 @@ pub(in crate::features::session) mod desktop {
                 self.subagents_unavailable = false;
                 self.jobs_unavailable = false;
                 self.pending_cancel = None;
+                self.deferred_cancels.clear();
                 self.generation += 1;
             }
 
@@ -2784,13 +2857,29 @@ pub(in crate::features::session) mod desktop {
                         report: Some(report),
                     };
                 }
-                let request = match method {
-                    DesktopMethod::CancelSubagent => session.issue_cancel_subagent(id.as_str()),
-                    DesktopMethod::CancelJob => session.issue_cancel_job(id.as_str()),
+                let target = match method {
+                    DesktopMethod::CancelSubagent => CancelTarget::Subagent(id),
+                    DesktopMethod::CancelJob => CancelTarget::Job(id),
                     _ => unreachable!("cancel is only called with a cancel method"),
+                };
+                let request = match &target {
+                    CancelTarget::Subagent(id) => session.issue_cancel_subagent(id.as_str()),
+                    CancelTarget::Job(id) => session.issue_cancel_job(id.as_str()),
                 };
                 let request = match request {
                     Ok(request) => request,
+                    Err(DesktopRpcError::RequestInFlight { .. })
+                        if !matches!(
+                            session.pending().map(|(_, method)| method),
+                            Some(DesktopMethod::CancelSubagent) | Some(DesktopMethod::CancelJob)
+                        ) =>
+                    {
+                        // An unrelated request (an automatic refresh, say)
+                        // holds the shared slot: keep the cancel intent and
+                        // retry it once that request settles.
+                        self.deferred_cancels.push_back(target);
+                        return Applied::default();
+                    }
                     Err(error) => {
                         return Applied {
                             sends: Vec::new(),
@@ -2799,17 +2888,32 @@ pub(in crate::features::session) mod desktop {
                     }
                 };
                 self.generation += 1;
-                self.pending_cancel = Some(match method {
-                    DesktopMethod::CancelSubagent => CancelTarget::Subagent(id),
-                    DesktopMethod::CancelJob => CancelTarget::Job(id),
-                    _ => unreachable!(),
-                });
+                self.pending_cancel = Some(target);
                 Applied {
                     sends: vec![Send {
                         request,
                         generation: self.generation,
                     }],
                     report: None,
+                }
+            }
+
+            /// Send the next queued cancel once the shared slot is free.
+            pub(in crate::features::session) fn pump_cancel(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if session.pending().is_some() {
+                    return Applied::default();
+                }
+                let Some(target) = self.deferred_cancels.pop_front() else {
+                    return Applied::default();
+                };
+                match target {
+                    CancelTarget::Subagent(id) => {
+                        self.cancel(session, DesktopMethod::CancelSubagent, id)
+                    }
+                    CancelTarget::Job(id) => self.cancel(session, DesktopMethod::CancelJob, id),
                 }
             }
 
@@ -3130,6 +3234,9 @@ pub(in crate::features::session) mod desktop {
             pub(crate) not_ready: bool,
             pub(crate) pending: bool,
             pub(crate) error: Option<String>,
+            /// The peer offers both subscription methods and has not refused
+            /// refresh: the plan card may show its refresh action.
+            pub(crate) can_refresh: bool,
         }
 
         pub(in crate::features::session) struct Subscription {
@@ -3138,6 +3245,17 @@ pub(in crate::features::session) mod desktop {
             providers: Vec<ProviderUsage>,
             /// A `get_subscription_usage` was issued for this backend.
             seeded: bool,
+            /// A Get answered successfully for this backend: the remote usage
+            /// path is proven and a refresh refusal cannot turn it legacy.
+            get_ok: bool,
+            /// The server refused a subscription method it advertised in a way
+            /// that keeps the screen on the legacy fallback; the refusal stays
+            /// until the backend resets, so events cannot revive automatic
+            /// refreshes.
+            refused: bool,
+            /// The server refused an advertised Refresh; refresh stays off
+            /// without discarding a remote Get that already succeeded.
+            refresh_refused: bool,
             /// A get/refresh request issued by this slice is in flight.
             pending: bool,
             /// The last failure, cleared by a successful answer.
@@ -3158,6 +3276,9 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     providers: Vec::new(),
                     seeded: false,
+                    get_ok: false,
+                    refused: false,
+                    refresh_refused: false,
                     pending: false,
                     report: None,
                     generation: 0,
@@ -3191,6 +3312,7 @@ pub(in crate::features::session) mod desktop {
                         .as_ref()
                         .filter(|report| !report.is_legacy() && !matches!(report, Report::NotReady))
                         .map(|report| report.message(words)),
+                    can_refresh: self.can_refresh(),
                 }
             }
 
@@ -3202,14 +3324,37 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// Whether the peer is known to lack the methods, or refused one it
-            /// advertised: the legacy-fallback signal for the Usage screen.
+            /// advertised in a way that leaves only the legacy fallback: an
+            /// advertised Refresh refused after a successful remote Get keeps
+            /// the remote snapshot instead. A refusal persists across events
+            /// until the backend resets.
             fn legacy(&self) -> bool {
-                match &self.report {
-                    Some(Report::UnsupportedMethod) => true,
-                    _ => self.capabilities.as_ref().is_some_and(|capabilities| {
+                self.refused
+                    || self.capabilities.as_ref().is_some_and(|capabilities| {
                         !capabilities.supports(DesktopMethod::GetSubscriptionUsage)
-                    }),
-                }
+                    })
+            }
+
+            /// Whether a refresh can be issued at all: the peer advertises both
+            /// subscription methods and has not refused one. Legacy Shells never
+            /// see a refresh attempt.
+            pub(in crate::features::session) fn can_refresh(&self) -> bool {
+                !self.legacy()
+                    && !self.refresh_refused
+                    && self.capabilities.as_ref().is_some_and(|capabilities| {
+                        capabilities.supports(DesktopMethod::GetSubscriptionUsage)
+                            && capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                    })
+            }
+
+            /// Whether the one-shot seed already ran for this backend.
+            pub(in crate::features::session) fn seeded(&self) -> bool {
+                self.seeded
+            }
+
+            /// Whether an advertised event populated providers before any seed.
+            pub(in crate::features::session) fn has_providers(&self) -> bool {
+                !self.providers.is_empty()
             }
 
             /// Ask the server for the whole-account snapshot once per backend.
@@ -3255,6 +3400,20 @@ pub(in crate::features::session) mod desktop {
                 session: &mut DesktopSession,
             ) -> Applied {
                 self.issue(session, DesktopMethod::RefreshSubscriptionUsage)
+            }
+
+            /// Refresh only when a refresh is supported and the shared Desktop
+            /// slot is free: automatic triggers and the chip's control wait
+            /// silently instead of colliding with another request or reporting
+            /// a failure for a busy channel.
+            pub(in crate::features::session) fn refresh_if_slot_free(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if !self.can_refresh() || session.pending().is_some() {
+                    return Applied::default();
+                }
+                self.refresh(session)
             }
 
             fn issue(&mut self, session: &mut DesktopSession, method: DesktopMethod) -> Applied {
@@ -3338,10 +3497,10 @@ pub(in crate::features::session) mod desktop {
                 let awaiting = session.pending().map(|(_, method)| method);
                 match session.accept_decoded(decoded) {
                     Ok(Some(DesktopRecord::Response(response))) => match awaiting {
-                        Some(DesktopMethod::GetSubscriptionUsage)
-                        | Some(DesktopMethod::RefreshSubscriptionUsage) => {
-                            self.apply_response(response)
-                        }
+                        Some(
+                            method @ (DesktopMethod::GetSubscriptionUsage
+                            | DesktopMethod::RefreshSubscriptionUsage),
+                        ) => self.apply_response(method, response),
                         _ => Applied::default(),
                     },
                     Ok(Some(DesktopRecord::Event(event))) => self.apply_event(event),
@@ -3386,6 +3545,9 @@ pub(in crate::features::session) mod desktop {
                 self.capabilities = None;
                 self.providers.clear();
                 self.seeded = false;
+                self.get_ok = false;
+                self.refused = false;
+                self.refresh_refused = false;
                 self.pending = false;
                 self.report = None;
                 self.generation += 1;
@@ -3414,11 +3576,21 @@ pub(in crate::features::session) mod desktop {
                 self.generation += 1;
             }
 
-            fn apply_response(&mut self, response: DesktopResponse) -> Applied {
+            fn apply_response(
+                &mut self,
+                method: DesktopMethod,
+                response: DesktopResponse,
+            ) -> Applied {
                 // The request is answered either way, so it is no longer pending.
                 self.pending = false;
                 match response.subscription_usage() {
                     Ok(usage) => {
+                        if method == DesktopMethod::GetSubscriptionUsage {
+                            self.get_ok = true;
+                            // A remote Get proves the RPC path works even if an
+                            // earlier Refresh was refused before the first Get.
+                            self.refused = false;
+                        }
                         self.providers = merge_full(&self.providers, usage.providers);
                         self.report = None;
                         Applied::default()
@@ -3426,6 +3598,13 @@ pub(in crate::features::session) mod desktop {
                     Err(DesktopRpcError::RemoteError(info))
                         if info.code == "unsupported_method" =>
                     {
+                        let refresh = method == DesktopMethod::RefreshSubscriptionUsage;
+                        if refresh {
+                            self.refresh_refused = true;
+                        }
+                        if !refresh || !self.get_ok {
+                            self.refused = true;
+                        }
                         self.report = Some(Report::UnsupportedMethod);
                         Applied {
                             report: Some(Report::UnsupportedMethod),
@@ -6830,6 +7009,161 @@ mod tests {
             second.report,
             Some(SubscriptionReport::Failure(_))
         ));
+    }
+
+    #[test]
+    fn subscription_guarded_refresh_skips_busy_and_duplicates_without_reporting() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        assert!(subscription.can_refresh());
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, json!([]))),
+        );
+        assert!(subscription.snapshot().can_refresh);
+
+        // The shared Desktop slot is busy with another slice's request: the
+        // guarded refresh must wait silently, not surface a failure.
+        let probe = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        let skipped = subscription.refresh_if_slot_free(&mut session);
+        assert!(skipped.sends.is_empty());
+        assert!(skipped.report.is_none());
+        session
+            .accept(&desktop_widget(snapshot_lines(probe.request_id(), 5)))
+            .unwrap();
+
+        let sent = subscription.refresh_if_slot_free(&mut session);
+        assert_eq!(sent.sends.len(), 1);
+        assert_eq!(
+            sent.sends[0].request.method(),
+            DesktopMethod::RefreshSubscriptionUsage
+        );
+        assert!(sent.report.is_none());
+
+        // Its own request pending: never duplicate it.
+        let duplicate = subscription.refresh_if_slot_free(&mut session);
+        assert!(duplicate.sends.is_empty());
+        assert!(duplicate.report.is_none());
+    }
+
+    #[test]
+    fn subscription_refusal_survives_rate_limit_events_until_reset() {
+        let (mut subscription, mut session) = subscription_ready(&["rate_limit"]);
+        let first = subscription.refresh_if_slot_free(&mut session);
+        assert_eq!(first.sends.len(), 1);
+        let id = first.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(&id, "unsupported_method", "nope")),
+        );
+        assert_eq!(applied.report, Some(SubscriptionReport::UnsupportedMethod));
+        assert!(subscription.snapshot().legacy);
+        assert!(!subscription.snapshot().can_refresh);
+
+        let event = subscription.apply(
+            &mut session,
+            &desktop_widget(rate_limit_lines(
+                1,
+                "response",
+                json!([claude_provider("ok")]),
+            )),
+        );
+        assert!(event.report.is_none());
+        assert_eq!(subscription.snapshot().providers.len(), 1);
+        assert!(
+            subscription.snapshot().legacy,
+            "the refusal is not lost when a rate_limit event clears the report"
+        );
+        assert!(!subscription.snapshot().can_refresh);
+        let after = subscription.refresh_if_slot_free(&mut session);
+        assert!(after.sends.is_empty() && after.report.is_none());
+
+        subscription.reset(&mut session);
+        assert!(!subscription.snapshot().legacy);
+    }
+
+    #[test]
+    fn subscription_refresh_refusal_after_successful_get_keeps_remote_usage() {
+        let (mut subscription, mut session) = subscription_ready(&["rate_limit"]);
+        let seeded = subscription.seed(&mut session);
+        assert_eq!(seeded.sends.len(), 1);
+        let id = seeded.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, json!([claude_provider("ok")]))),
+        );
+        assert!(applied.report.is_none());
+        assert!(!subscription.snapshot().legacy);
+        assert_eq!(subscription.snapshot().providers.len(), 1);
+
+        // The server refuses the advertised refresh after the Get succeeded.
+        // That stops refresh, but the remote snapshot is still the source.
+        let refreshed = subscription.refresh(&mut session);
+        assert_eq!(refreshed.sends.len(), 1);
+        let id = refreshed.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(&id, "unsupported_method", "nope")),
+        );
+        assert_eq!(applied.report, Some(SubscriptionReport::UnsupportedMethod));
+        let snapshot = subscription.snapshot();
+        assert!(
+            !snapshot.legacy,
+            "a successful Get keeps the Usage screen on remote usage"
+        );
+        assert!(!snapshot.can_refresh, "the refused refresh stays off");
+        assert_eq!(snapshot.providers.len(), 1, "the remote providers are kept");
+
+        // A valid advertised rate_limit event still reconciles the remote
+        // usage instead of switching to the local fallback.
+        let event = subscription.apply(
+            &mut session,
+            &desktop_widget(rate_limit_lines(
+                1,
+                "response",
+                json!([provider_json("codex", "ok", json!([]))]),
+            )),
+        );
+        assert!(event.report.is_none());
+        let snapshot = subscription.snapshot();
+        assert!(!snapshot.legacy, "the rate_limit event stays remote");
+        assert_eq!(snapshot.providers.len(), 2);
+        assert!(!snapshot.can_refresh);
+        let after = subscription.refresh_if_slot_free(&mut session);
+        assert!(after.sends.is_empty() && after.report.is_none());
+
+        subscription.reset(&mut session);
+        assert!(!subscription.snapshot().legacy);
+    }
+
+    #[test]
+    fn subscription_guarded_refresh_stays_off_legacy_and_refused_methods() {
+        // A Shell that does not advertise the refresh method is never asked
+        // and reports nothing.
+        let mut missing = Subscription::new();
+        missing.set_capabilities(supervision_capabilities(&["get_subscription_usage"], &[]));
+        assert!(!missing.can_refresh());
+        assert!(!missing.snapshot().can_refresh);
+        let mut missing_session = DesktopSession::new();
+        let applied = missing.refresh_if_slot_free(&mut missing_session);
+        assert!(applied.sends.is_empty() && applied.report.is_none());
+
+        // A server that refused a refresh it advertised becomes legacy, and
+        // later automatic refreshes stay off too.
+        let (mut refused, mut refused_session) = subscription_ready(&[]);
+        let first = refused.refresh_if_slot_free(&mut refused_session);
+        assert_eq!(first.sends.len(), 1);
+        let id = first.sends[0].request.request_id().to_string();
+        let applied = refused.apply(
+            &mut refused_session,
+            &desktop_widget(error_lines(&id, "unsupported_method", "nope")),
+        );
+        assert!(applied.report.is_some());
+        assert!(refused.snapshot().legacy);
+        assert!(!refused.snapshot().can_refresh);
+        let after = refused.refresh_if_slot_free(&mut refused_session);
+        assert!(after.sends.is_empty() && after.report.is_none());
     }
 
     #[test]

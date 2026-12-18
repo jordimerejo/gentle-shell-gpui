@@ -26,6 +26,7 @@ mod fork;
 mod history;
 pub mod input_style;
 mod lifecycle;
+mod plan_refresh;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -381,6 +382,9 @@ pub struct SessionView {
     /// it had nothing to show: the chip is hidden without data, so it can't
     /// wait for its card to open (at most once per `PLAN_SEED_EVERY`).
     plan_seed_asked: std::cell::Cell<Option<std::time::Instant>>,
+    /// Automatic subscription refresh: last request time and the one running
+    /// timer (`plan_refresh.rs`).
+    plan_refresh: plan_refresh::State,
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -651,6 +655,7 @@ impl SessionView {
             window_handle: window.window_handle(),
             local_offset: std::cell::OnceCell::new(),
             plan_seed_asked: std::cell::Cell::new(None),
+            plan_refresh: plan_refresh::State::new(),
         };
         if start_now {
             this.ensure_started(window, cx);

@@ -90,6 +90,7 @@ impl SessionView {
                 self.extension.dialogs.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
+                self.reset_plan_refresh();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
             }
@@ -255,6 +256,7 @@ impl SessionView {
                     cx,
                 );
             }
+            self.plan_refresh_turn_ended(cx);
         }
         if effects.settled {
             // A read started before this turn ended may not include its last edits.
@@ -517,6 +519,7 @@ impl SessionView {
                     }
                     _ => self.apply_subscription(applied, cx),
                 }
+                self.sync_deferred_cancel(cx);
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);
@@ -626,6 +629,7 @@ impl SessionView {
             }
         }
         self.sync_review(cx);
+        self.sync_plan_refresh_deferred(cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request
