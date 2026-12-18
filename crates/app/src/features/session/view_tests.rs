@@ -1076,6 +1076,7 @@ fn the_agents_window_thread_follows_the_end(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_jobs_chip_shows_the_running_count_after_helpers(cx: &mut TestAppContext) {
     let (view, cx) = three_jobs(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
     assert!(drawn(cx, "jobs-chip"));
     let tally = view.read_with(cx, |view, _| view.job_tally());
     assert_eq!(
@@ -1089,6 +1090,42 @@ fn the_jobs_chip_shows_the_running_count_after_helpers(cx: &mut TestAppContext) 
     let helpers = cx.debug_bounds("helpers-chip").expect("helpers drawn");
     let jobs = cx.debug_bounds("jobs-chip").expect("jobs drawn");
     assert!(jobs.left() > helpers.left(), "jobs follows helpers");
+    assert!(
+        drawn(cx, "jobs-chip-pulse"),
+        "running job pulses the chip icon"
+    );
+}
+
+#[gpui::test]
+fn the_jobs_chip_stays_still_when_no_job_runs(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    seed_jobs(
+        &view,
+        &[],
+        json!([{"id": "job-done", "label": "cargo test", "status": "exited",
+                "startedAt": 1, "endedAt": 2, "exitCode": 0}]),
+        cx,
+    );
+    view.update(cx, |_, cx| cx.notify());
+    assert!(drawn(cx, "jobs-chip"));
+    assert!(!drawn(cx, "jobs-chip-pulse"), "idle jobs chip stays still");
+}
+
+#[gpui::test]
+fn the_jobs_chip_stays_still_under_reduced_motion(cx: &mut TestAppContext) {
+    let (view, cx) = three_jobs(cx);
+    assert!(drawn(cx, "jobs-chip"));
+    assert!(
+        !drawn(cx, "jobs-chip-pulse"),
+        "reduced motion keeps the running Jobs icon still"
+    );
+    view.update(cx, |_, cx| cx.notify());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("jobs-chip").is_some());
+    assert!(
+        cx.debug_bounds("jobs-chip-pulse").is_none(),
+        "an unrelated redraw still does not wrap it in ui::pulse"
+    );
 }
 
 #[gpui::test]
