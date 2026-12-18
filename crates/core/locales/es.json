@@ -1380,6 +1380,7 @@
   "session.agents.detail.error": "ERROR",
   "session.agents.usage.tokens": "Tokens",
   "session.agents.usage.reasoning": "Razonamiento",
+  "session.agents.usage.breakdown_not_reported": "Todavía no se ha informado el desglose de tokens.",
   "session.agents.unavailable": "no disponible",
   "session.agents.thread.dropped": "elementos anteriores descartados",
   "session.agents.thread.not_shown": "elementos anteriores sin mostrar",

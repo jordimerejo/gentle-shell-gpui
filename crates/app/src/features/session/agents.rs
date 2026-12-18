@@ -14,7 +14,7 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size, h_flex, v_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, JobExitCode};
+use pi_rpc::desktop_rpc::{DesktopAgent, DesktopAgentUsage, DesktopJob, JobExitCode};
 
 use super::SessionView;
 use super::state::desktop;
@@ -265,36 +265,34 @@ impl<'a> Helper<'a> {
     }
 }
 
+/// One usage row: its interface label key and recorded count, `None` when a
+/// breakdown field was not recorded yet.
+fn agent_usage_fields(usage: &DesktopAgentUsage) -> [(&'static str, Option<u64>); 5] {
+    [
+        ("session.agents.usage.tokens", Some(usage.total)),
+        ("session.usage.input", usage.input),
+        ("session.usage.output", usage.output),
+        ("session.usage.cache_read", usage.cache),
+        ("session.agents.usage.reasoning", usage.reasoning),
+    ]
+}
+
 /// Token breakdown lines for one typed subagent, with an honest "unavailable"
 /// marker where a breakdown field is not recorded (an in-flight task, or a
 /// restored run that never recorded one). Its labels are the interface's text,
 /// so it takes the app; model and cost are shown separately by the detail pane.
+#[cfg(test)]
 pub fn agent_usage_lines(agent: &DesktopAgent, cx: &App) -> Vec<(String, String)> {
-    let usage = &agent.usage;
     let unavailable = language::text(cx, "session.agents.unavailable");
-    let token = |value: Option<u64>| value.map_or_else(|| unavailable.clone(), format_tokens);
-    vec![
-        (
-            language::text(cx, "session.agents.usage.tokens"),
-            format_tokens(usage.total),
-        ),
-        (
-            language::text(cx, "session.usage.input"),
-            token(usage.input),
-        ),
-        (
-            language::text(cx, "session.usage.output"),
-            token(usage.output),
-        ),
-        (
-            language::text(cx, "session.usage.cache_read"),
-            token(usage.cache),
-        ),
-        (
-            language::text(cx, "session.agents.usage.reasoning"),
-            token(usage.reasoning),
-        ),
-    ]
+    agent_usage_fields(&agent.usage)
+        .into_iter()
+        .map(|(label, value)| {
+            (
+                language::text(cx, label),
+                value.map_or_else(|| unavailable.clone(), format_tokens),
+            )
+        })
+        .collect()
 }
 
 /// The word for `count` of something, as the interface says it: the singular
@@ -1397,6 +1395,7 @@ impl SessionView {
 
         let right = v_flex()
             .id("agents-detail")
+            .debug_selector(|| "agents-detail".into())
             .w(relative(0.36))
             .min_w(rems(240. / 16.))
             .max_w(rems(420. / 16.))
@@ -1753,7 +1752,13 @@ impl SessionView {
     }
 
     fn render_agent_detail(&self, helper: &Helper, now: u64, cx: &App) -> AnyElement {
-        let field = |label: String, value: String, mono: bool| {
+        fn field(
+            label: impl Into<SharedString>,
+            value: impl Into<SharedString>,
+            mono: bool,
+        ) -> Div {
+            let label = label.into();
+            let value = value.into();
             v_flex().gap_1().child(ui::section_label(label)).child(
                 div()
                     .text_sm()
@@ -1763,7 +1768,7 @@ impl SessionView {
                     })
                     .child(value),
             )
-        };
+        }
         // A card never squeezes its label: it keeps the width its label needs
         // on one line (English labels fit the narrowest pane, so it changes
         // nothing there) and moves to the next line of its row instead.
@@ -1816,10 +1821,16 @@ impl SessionView {
                                     language::text(cx, "session.agents.unavailable")
                                 }),
                             ))
-                            .child(stat(
-                                language::text(cx, "session.agents.detail.cost"),
-                                format_cost(agent.usage.cost),
-                            )),
+                            .child(
+                                stat(
+                                    language::text(cx, "session.agents.detail.cost"),
+                                    format_cost(agent.usage.cost),
+                                )
+                                .debug_selector({
+                                    let cost = agent.usage.cost;
+                                    move || format!("agent-detail-cost={}", format_cost(cost))
+                                }),
+                            ),
                     )
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
@@ -1838,19 +1849,46 @@ impl SessionView {
                                 )),
                         )
                     })
-                    .child(
+                    .child({
+                        let mut missing = false;
+                        let rows = agent_usage_fields(&agent.usage)
+                            .into_iter()
+                            .filter_map(|(label_key, recorded)| {
+                                let Some(recorded) = recorded else {
+                                    missing = true;
+                                    return None;
+                                };
+                                let label: SharedString = language::text(cx, label_key).into();
+                                let value: SharedString = format_tokens(recorded).into();
+                                let key = (label.clone(), value.clone());
+                                Some(field(label, value, true).debug_selector(move || {
+                                    format!("agent-usage:{}={}", key.0, key.1)
+                                }))
+                            })
+                            .collect::<Vec<_>>();
                         v_flex()
                             .gap_1()
                             .child(ui::section_label(language::text(
                                 cx,
                                 "session.agents.detail.usage",
                             )))
-                            .children(
-                                agent_usage_lines(agent, cx)
-                                    .into_iter()
-                                    .map(|(label, value)| field(label, value, true)),
-                            ),
-                    )
+                            .children(rows)
+                            .when(missing, |d| {
+                                let note: SharedString = language::text(
+                                    cx,
+                                    "session.agents.usage.breakdown_not_reported",
+                                )
+                                .into();
+                                let key = note.clone();
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ui::faint())
+                                        .debug_selector(move || format!("agent-usage-note:{key}"))
+                                        .child(note),
+                                )
+                            })
+                    })
                     .when_some(agent.thinking.clone(), |d, thinking| {
                         d.child(field(
                             language::text(cx, "session.agents.detail.thinking"),

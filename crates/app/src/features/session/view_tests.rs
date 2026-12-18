@@ -2,6 +2,7 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod agent_usage;
 mod conversation_only;
 mod remote_profiles;
 mod remote_resume;
