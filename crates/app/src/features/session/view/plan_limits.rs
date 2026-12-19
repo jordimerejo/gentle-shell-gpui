@@ -29,8 +29,6 @@ use crate::shared::ui;
 /// An older Shell keeps its windows out of Desktop RPC: the popover says so
 /// instead of inventing rows.
 const LEGACY_KEY: &str = "session.plan.legacy";
-/// How often a hidden plan-limits chip asks for the usage again.
-const PLAN_SEED_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// A Shell that offers the methods but has not reported windows yet.
 const NO_DATA_KEY: &str = "session.plan.no_data";
 
@@ -272,9 +270,9 @@ impl SessionView {
     /// toned by the shared 80/95 thresholds. With several, the trigger shows
     /// the most pressing and how many more there are (not when `compact`);
     /// the card lists them all. While it has nothing to show and the session
-    /// has a model, it asks for the subscription usage itself — outside the
-    /// render pass, at most once per [`PLAN_SEED_EVERY`] (seeding is
-    /// idempotent, like the Usage screen's).
+    /// has a model, it schedules the seed check outside the render pass; the
+    /// policy in `plan_refresh` decides whether a request goes out, coalesces
+    /// a demand behind an unrelated busy slot and throttles sent seeds.
     pub(super) fn render_plan_limits_chip(
         &self,
         legacy_chips_shown: bool,
@@ -293,8 +291,8 @@ impl SessionView {
         );
         let Some(chip) = chip else {
             // Hidden without data, so its card can't open to ask for it: once
-            // the session has a model, ask here (seeding is idempotent and a
-            // no-op on Shells without the method), throttled.
+            // the session has a model, schedule the seed check (seeding is
+            // idempotent and a no-op on Shells without the method).
             if self.models.current.is_some() {
                 self.ask_plan_usage(cx);
             }
@@ -460,26 +458,44 @@ impl SessionView {
         )
     }
 
-    /// Ask for the subscription usage outside the render pass, at most once
-    /// per [`PLAN_SEED_EVERY`] while the chip has nothing to show.
+    /// Whether the plan chip has nothing to show for this session right now,
+    /// which is when the one-shot seed is wanted.
+    pub(in crate::features::session) fn plan_chip_hidden(&self, cx: &App) -> bool {
+        let snapshot = self.subscription_snapshot(cx);
+        plan_chip(
+            &snapshot.providers,
+            snapshot.legacy,
+            false,
+            &self.extension.rate_limits,
+            &self.usage_scope(),
+            *self.local_offset.get_or_init(local_offset_secs),
+            now_ms(),
+        )
+        .is_none()
+    }
+
+    /// Schedule the seed check outside the render pass while the chip has
+    /// nothing to show. The policy in `plan_refresh` decides whether a request
+    /// goes out, coalesces one demand behind an unrelated busy slot and marks
+    /// the throttle only when a Get was actually sent.
     fn ask_plan_usage(&self, cx: &mut Context<Self>) {
         // Asking a sleeping session starts its agent: this is the tab asking
         // on its own, so it waits for the session to be awake (`sleep.rs`).
         if !self.asks_on_its_own() {
             return;
         }
-        let now = cx.background_executor().now();
-        if self
-            .plan_seed_asked
-            .get()
-            .is_some_and(|last| now.duration_since(last) < PLAN_SEED_EVERY)
+        if self.plan_refresh.seed_deferred()
+            || self.desktop.subscription_request_busy()
+            || self.desktop.subscription_seeded()
+            || (!self.desktop.subscription_can_seed() && !self.desktop.subscription_not_ready())
         {
             return;
         }
-        self.plan_seed_asked.set(Some(now));
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let _ = weak.update(cx, |this, cx| this.subscription_seed(cx));
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_plan_seed(cx);
+            });
         });
     }
 }

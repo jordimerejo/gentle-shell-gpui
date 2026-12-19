@@ -26,6 +26,8 @@ use super::SessionView;
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(60);
 /// Refresh cadence while the agent is running.
 pub(super) const RUNNING_EVERY: Duration = Duration::from_secs(120);
+/// How often the one-shot plan seed may be asked for a session.
+pub(super) const PLAN_SEED_EVERY: Duration = Duration::from_secs(30);
 
 /// What asked for a subscription refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,13 @@ pub(super) struct State {
     /// Whether the deferred demand arrived while the session asked on its own:
     /// sleep cancels those, but not an explicit manual click made while asleep.
     deferred_awake: bool,
+    /// One coalesced one-shot seed demand that has not been sent yet because
+    /// an unrelated request held the shared Desktop slot or the capabilities
+    /// probe had not answered.
+    deferred_seed: bool,
+    /// The last verified model whose seed eligibility view sync checked, so a
+    /// model that becomes known triggers the seed once without polling render.
+    seed_model: Option<(String, String)>,
     epoch: u64,
     ticking: bool,
     _ticker: Option<Task<()>>,
@@ -100,6 +109,8 @@ impl State {
             last: None,
             deferred: None,
             deferred_awake: false,
+            deferred_seed: false,
+            seed_model: None,
             epoch: 0,
             ticking: false,
             _ticker: None,
@@ -141,12 +152,36 @@ impl State {
         self.deferred_awake = false;
     }
 
+    pub(super) fn defer_seed(&mut self) {
+        self.deferred_seed = true;
+    }
+
+    pub(super) fn seed_deferred(&self) -> bool {
+        self.deferred_seed
+    }
+
+    pub(super) fn clear_deferred_seed(&mut self) {
+        self.deferred_seed = false;
+    }
+
+    pub(super) fn seed_model(&self) -> Option<(&str, &str)> {
+        self.seed_model
+            .as_ref()
+            .map(|(provider, id)| (provider.as_str(), id.as_str()))
+    }
+
+    pub(super) fn note_seed_model(&mut self, model: Option<(String, String)>) {
+        self.seed_model = model;
+    }
+
     /// The backend was replaced or the conversation switched: nothing the old
-    /// one told us applies.
+    /// one told us applies. The view-sync model marker stays: it only dedupes
+    /// view sync triggers, while model verification triggers the seed directly.
     pub(super) fn reset(&mut self) {
         self.last = None;
         self.deferred = None;
         self.deferred_awake = false;
+        self.deferred_seed = false;
         self.ticking = false;
         self.epoch = self.epoch.wrapping_add(1);
         self._ticker = None;
@@ -227,9 +262,110 @@ impl SessionView {
     /// Cancel a demand queued before the session went to sleep. A manual
     /// click made while already asleep carries its own priority and stays.
     fn cancel_deferred_from_before_sleep(&mut self) {
-        if !self.asks_on_its_own() && self.plan_refresh.deferred_was_awake() {
-            self.plan_refresh.clear_deferred();
+        if !self.asks_on_its_own() {
+            self.plan_refresh.clear_deferred_seed();
+            if self.plan_refresh.deferred_was_awake() {
+                self.plan_refresh.clear_deferred();
+            }
         }
+    }
+
+    /// Whether the one-shot seed is wanted now: an awake session with a known
+    /// verified model and scope, still unseeded, whose plan chip has nothing
+    /// to show.
+    fn plan_seed_wanted(&self, cx: &App) -> bool {
+        self.link().is_some()
+            && self.asks_on_its_own()
+            && self.models.current.is_some()
+            && !self.usage_scope().is_empty()
+            && !self.desktop.subscription_seeded()
+            && self.plan_chip_hidden(cx)
+    }
+
+    /// Remember the verified model view sync last checked, without allocating
+    /// while it stays the same.
+    fn note_seed_model(&mut self) {
+        let current = self
+            .models
+            .current
+            .as_ref()
+            .map(|model| (model.provider.as_str(), model.id.as_str()));
+        if self.plan_refresh.seed_model() == current {
+            return;
+        }
+        let model = current.map(|(provider, id)| (provider.to_string(), id.to_string()));
+        self.plan_refresh.note_seed_model(model);
+    }
+
+    /// Trigger the one-shot seed when the verified model became known or
+    /// changed, independent of render.
+    pub(super) fn sync_plan_seed_for_model(&mut self, cx: &mut Context<Self>) -> bool {
+        let current = self
+            .models
+            .current
+            .as_ref()
+            .map(|model| (model.provider.as_str(), model.id.as_str()));
+        if self.plan_refresh.seed_model() == current {
+            return false;
+        }
+        self.sync_plan_seed(cx)
+    }
+
+    /// Issue the one-shot seed when eligible and the shared Desktop slot is
+    /// free. An unrelated busy slot leaves one coalesced demand and never
+    /// marks the seed timestamp; a pending subscription request is never
+    /// duplicated, and a known legacy/unsupported refusal ends the demand.
+    pub(super) fn sync_plan_seed(&mut self, cx: &mut Context<Self>) -> bool {
+        self.note_seed_model();
+        self.cancel_deferred_from_before_sleep();
+        if !self.plan_seed_wanted(cx) {
+            self.plan_refresh.clear_deferred_seed();
+            return false;
+        }
+        let now = cx.background_executor().now();
+        if self
+            .plan_seed_asked
+            .get()
+            .is_some_and(|last| now.duration_since(last) < PLAN_SEED_EVERY)
+        {
+            return false;
+        }
+        if self.desktop.subscription_request_busy() {
+            self.plan_refresh.clear_deferred_seed();
+            return false;
+        }
+        if self.desktop.subscription_slot_busy() {
+            if self.desktop.subscription_slot_unrelated_busy() {
+                self.plan_refresh.defer_seed();
+            }
+            return false;
+        }
+        if !self.desktop.subscription_can_seed() {
+            if self.desktop.subscription_not_ready() {
+                self.plan_refresh.defer_seed();
+            } else {
+                self.plan_refresh.clear_deferred_seed();
+            }
+            return false;
+        }
+        self.plan_refresh.clear_deferred_seed();
+        let sent = self.subscription_seed(cx);
+        if sent {
+            self.plan_seed_asked.set(Some(now));
+        }
+        sent
+    }
+
+    /// Retry the one coalesced seed demand once the shared slot is free. Called
+    /// from the existing Desktop record, timeout and disposition reconciliation
+    /// paths, so it neither polls nor spins; a reset or sleep that cleared the
+    /// demand leaves nothing to revive.
+    pub(super) fn sync_plan_seed_deferred(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_deferred_from_before_sleep();
+        if !self.plan_refresh.seed_deferred() {
+            return false;
+        }
+        self.sync_plan_seed(cx)
     }
 
     /// Ask for a refresh when the policy says it is due, without reporting a
@@ -345,9 +481,10 @@ impl SessionView {
     }
 
     /// The backend went away or switched conversations: drop the old policy
-    /// clock and timer.
+    /// clock, deferred demands and timer, and clear the seed throttle.
     pub(super) fn reset_plan_refresh(&mut self) {
         self.plan_refresh.reset();
+        self.plan_seed_asked.set(None);
     }
 }
 

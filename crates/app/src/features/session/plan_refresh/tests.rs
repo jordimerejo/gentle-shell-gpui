@@ -46,6 +46,42 @@ fn plan_tab(
     gpui_kit::Entity<SessionView>,
     &mut gpui_kit::VisualTestContext,
 ) {
+    plan_tab_from(cx, verified_model(), seed, rate_limit, suppress_auto_seed)
+}
+
+fn verified_model() -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "id": "claude-sonnet-4",
+        "name": "Claude",
+        "provider": "anthropic",
+        "contextWindow": 200000
+    }))
+}
+
+fn verified_model_state() -> serde_json::Value {
+    serde_json::json!({"model": verified_model().unwrap()})
+}
+
+fn config_failed_response(request_id: &str) -> pi_rpc::UiRequest {
+    record(serde_json::json!({
+        "schema": pi_rpc::desktop_rpc::SCHEMA,
+        "kind": "response",
+        "requestId": request_id,
+        "ok": false,
+        "error": {"code": "write_failed", "message": "nope"},
+    }))
+}
+
+fn plan_tab_from(
+    cx: &mut gpui_kit::TestAppContext,
+    model: Option<serde_json::Value>,
+    seed: bool,
+    rate_limit: Option<serde_json::Value>,
+    suppress_auto_seed: bool,
+) -> (
+    gpui_kit::Entity<SessionView>,
+    &mut gpui_kit::VisualTestContext,
+) {
     use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
     use serde_json::json;
 
@@ -60,12 +96,7 @@ fn plan_tab(
         view.backend.started = true;
         let (session, _incoming) = pi_rpc::remote::RemoteSession::new("plan-refresh");
         view.backend.status = BackendStatus::Ready(Link::Remote(session));
-        view.models.current = ModelInfo::parse(&json!({
-            "id": "claude-sonnet-4",
-            "name": "Claude",
-            "provider": "anthropic",
-            "contextWindow": 200000
-        }));
+        view.models.current = model.as_ref().and_then(ModelInfo::parse);
         let _ = view.desktop.ready(true);
         view.desktop.ui(&record(json!({
             "schema": SCHEMA,
@@ -1223,4 +1254,365 @@ fn cancel_subagent_during_pending_automatic_refresh_retries_when_refresh_times_o
         Some(DesktopMethod::CancelSubagent),
         "the cancel is retried when the refresh times out"
     );
+}
+
+#[gpui_kit::test]
+fn model_verification_triggers_eligible_seed_when_slot_free(cx: &mut gpui_kit::TestAppContext) {
+    use pi_rpc::Incoming;
+    use pi_rpc::desktop_rpc::{DesktopMethod, SCHEMA};
+    use serde_json::json;
+
+    let (view, cx) = plan_tab_from(cx, None, false, None, false);
+    view.read_with(cx, |view, _| {
+        assert!(view.models.current.is_none());
+        assert!(
+            !view.desktop.subscription_seeded(),
+            "a new session with an unknown model does not seed"
+        );
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "no desktop request before the model is verified"
+    );
+
+    let verified_at = view.update(cx, |view, cx| {
+        let now = cx.background_executor().now();
+        view.apply_state(&verified_model_state());
+        view.sync_view(cx);
+        now
+    });
+    let (seed_id, method) = view
+        .update(cx, |view, _| {
+            view.desktop
+                .session()
+                .pending()
+                .map(|(id, method)| (id.to_string(), method))
+        })
+        .expect("the verified model seeds immediately when the slot is free");
+    assert_eq!(method, DesktopMethod::GetSubscriptionUsage);
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.subscription_seeded());
+        assert_eq!(
+            view.plan_seed_asked.get(),
+            Some(verified_at),
+            "only a sent seed marks the throttle timestamp"
+        );
+        assert_eq!(
+            view.usage_scope(),
+            vec!["anthropic".to_string()],
+            "the verified model provider drives the scope"
+        );
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [Incoming::Ui(record(json!({
+                "schema": SCHEMA,
+                "kind": "response",
+                "requestId": seed_id,
+                "ok": true,
+                "data": {"providers": []},
+            })))],
+            window,
+            cx,
+        );
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "the seed Get stays one-shot"
+    );
+}
+
+#[gpui_kit::test]
+fn provisional_default_does_not_seed_before_model_verification(cx: &mut gpui_kit::TestAppContext) {
+    use gentle_core::agent_settings::DefaultModel;
+    use pi_rpc::desktop_rpc::DesktopMethod;
+    use serde_json::json;
+
+    use crate::features::session::state::Provisional;
+
+    let (view, cx) = plan_tab_from(cx, None, false, None, false);
+    view.update(cx, |view, cx| {
+        view.models.provisional = Provisional::Shown(DefaultModel {
+            provider: Some("openai".into()),
+            model: "gpt-5".into(),
+        });
+        view.sync_view(cx);
+        assert!(view.usage_scope().is_empty());
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "a provisional default is not a verified model or provider scope"
+    );
+
+    // An unverified answer still seeds nothing.
+    view.update(cx, |view, cx| {
+        view.apply_state(&json!({"model": {"id": "unknown"}}));
+        view.sync_view(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None
+    );
+
+    view.update(cx, |view, cx| {
+        view.apply_state(&verified_model_state());
+        view.sync_view(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        Some(DesktopMethod::GetSubscriptionUsage),
+        "verification seeds for the verified model"
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.usage_scope(), vec!["anthropic".to_string()]);
+    });
+}
+
+#[gpui_kit::test]
+fn hidden_chip_seed_waits_for_unrelated_slot_and_sends_once_when_free(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use pi_rpc::Incoming;
+    use pi_rpc::desktop_rpc::{ConfigStore, DesktopMethod, SCHEMA};
+    use serde_json::json;
+
+    let (view, cx) = plan_tab_from(cx, None, false, None, false);
+    let config_id = view.update(cx, |view, _| {
+        let request = view
+            .desktop
+            .session()
+            .issue_get_config(ConfigStore::Profiles)
+            .expect("config request queued");
+        request.request_id().to_string()
+    });
+    view.update(cx, |view, cx| {
+        view.apply_state(&verified_model_state());
+        view.sync_view(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        Some(DesktopMethod::GetConfig),
+        "the unrelated request keeps the slot"
+    );
+    view.read_with(cx, |view, _| {
+        assert!(!view.desktop.subscription_seeded());
+        assert_eq!(
+            view.plan_seed_asked.get(),
+            None,
+            "a busy slot does not mark the seed timestamp"
+        );
+        assert!(view.plan_refresh.seed_deferred(), "one coalesced demand");
+    });
+
+    // No idle polling or busy spin while the slot stays occupied.
+    cx.executor().advance_clock(Duration::from_secs(45));
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        Some(DesktopMethod::GetConfig)
+    );
+
+    let free_at = view.update(cx, |_, cx| cx.background_executor().now());
+    let (seed_id, method) = view
+        .update_in(cx, |view, window, cx| {
+            view.handle_batch(
+                [Incoming::Ui(config_failed_response(&config_id))],
+                window,
+                cx,
+            );
+            view.desktop
+                .session()
+                .pending()
+                .map(|(id, method)| (id.to_string(), method))
+        })
+        .expect("the deferred seed runs when the slot frees");
+    assert_eq!(method, DesktopMethod::GetSubscriptionUsage);
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.subscription_seeded());
+        assert!(!view.plan_refresh.seed_deferred());
+        assert_eq!(
+            view.plan_seed_asked.get(),
+            Some(free_at),
+            "the deferred retry marks the fake-clock timestamp on send"
+        );
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [Incoming::Ui(record(json!({
+                "schema": SCHEMA,
+                "kind": "response",
+                "requestId": seed_id,
+                "ok": true,
+                "data": {"providers": []},
+            })))],
+            window,
+            cx,
+        );
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "the seed Get is sent exactly once"
+    );
+
+    cx.executor().advance_clock(Duration::from_secs(60));
+    view.update(cx, |view, cx| {
+        view.sync_view(cx);
+        view.sync_plan_seed(cx);
+        view.sync_plan_seed_deferred(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "no duplicate Get later"
+    );
+}
+
+#[gpui_kit::test]
+fn deferred_seed_is_cancelled_by_sleep_and_reset(cx: &mut gpui_kit::TestAppContext) {
+    use pi_rpc::Incoming;
+    use pi_rpc::desktop_rpc::ConfigStore;
+
+    let (view, cx) = plan_tab_from(cx, None, false, None, false);
+    let config_id = view.update(cx, |view, _| {
+        let request = view
+            .desktop
+            .session()
+            .issue_get_config(ConfigStore::Profiles)
+            .expect("config request queued");
+        request.request_id().to_string()
+    });
+    view.update(cx, |view, cx| {
+        view.apply_state(&verified_model_state());
+        view.sync_view(cx);
+    });
+    assert!(view.read_with(cx, |view, _| view.plan_refresh.seed_deferred()));
+
+    // Sleep cancels the queued demand before the slot frees.
+    view.update(cx, |view, _| view.asleep = true);
+    let pending = view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [Incoming::Ui(config_failed_response(&config_id))],
+            window,
+            cx,
+        );
+        view.desktop.session().pending().map(|(_, method)| method)
+    });
+    assert_eq!(pending, None, "sleep cancels the deferred seed");
+    view.read_with(cx, |view, _| {
+        assert!(!view.plan_refresh.seed_deferred());
+        assert_eq!(view.plan_seed_asked.get(), None);
+    });
+    view.update(cx, |view, cx| {
+        view.asleep = false;
+        view.sync_view(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop.session().pending().map(|(_, method)| method)
+        }),
+        None,
+        "the cancelled demand does not revive on wake"
+    );
+
+    // Reset (backend/conversation change) cancels the demand and throttle.
+    let config_id = view.update(cx, |view, _| {
+        let request = view
+            .desktop
+            .session()
+            .issue_get_config(ConfigStore::Profiles)
+            .expect("config request queued");
+        request.request_id().to_string()
+    });
+    view.update(cx, |view, cx| {
+        view.sync_plan_seed(cx);
+        assert!(view.plan_refresh.seed_deferred());
+        let now = cx.background_executor().now();
+        view.plan_seed_asked.set(Some(now));
+    });
+    view.update(cx, |view, _| view.reset_plan_refresh());
+    view.read_with(cx, |view, _| {
+        assert!(!view.plan_refresh.seed_deferred());
+        assert_eq!(
+            view.plan_seed_asked.get(),
+            None,
+            "reset clears the seed throttle"
+        );
+    });
+    let pending = view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [Incoming::Ui(config_failed_response(&config_id))],
+            window,
+            cx,
+        );
+        view.desktop.session().pending().map(|(_, method)| method)
+    });
+    assert_eq!(pending, None, "reset cancels the deferred seed");
+}
+
+#[gpui_kit::test]
+fn pending_subscription_request_is_not_duplicated_by_seed(cx: &mut gpui_kit::TestAppContext) {
+    use pi_rpc::desktop_rpc::DesktopMethod;
+
+    let (view, cx) = plan_tab_from(cx, None, false, None, false);
+    let (refresh_id, method) = view.update(cx, |view, _| {
+        let applied = view.desktop.subscription_refresh();
+        assert_eq!(applied.sends.len(), 1);
+        view.desktop
+            .session()
+            .pending()
+            .map(|(id, method)| (id.to_string(), method))
+            .expect("the refresh request occupies the slot")
+    });
+    assert_eq!(method, DesktopMethod::RefreshSubscriptionUsage);
+
+    view.update(cx, |view, cx| {
+        view.apply_state(&verified_model_state());
+        view.sync_view(cx);
+        view.sync_plan_seed(cx);
+    });
+    assert_eq!(
+        view.update(cx, |view, _| {
+            view.desktop
+                .session()
+                .pending()
+                .map(|(id, method)| (id.to_string(), method))
+        }),
+        Some((refresh_id, DesktopMethod::RefreshSubscriptionUsage)),
+        "a pending subscription request is never duplicated"
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.plan_seed_asked.get(),
+            None,
+            "no seed timestamp was marked"
+        );
+        assert!(
+            !view.plan_refresh.seed_deferred(),
+            "no seed demand queued behind a subscription request"
+        );
+    });
 }

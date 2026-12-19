@@ -630,6 +630,7 @@ impl SessionView {
         }
         self.sync_review(cx);
         self.sync_plan_refresh_deferred(cx);
+        self.sync_plan_seed_deferred(cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request

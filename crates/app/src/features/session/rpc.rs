@@ -896,6 +896,7 @@ impl SessionView {
         self.sync_output(cx);
         self.sync_voice(cx);
         self.sync_plan_refresh_deferred(cx);
+        self.sync_plan_seed_deferred(cx);
     }
 
     /// Pi answered the outer prompt: hand the disposition to the slice that
@@ -985,6 +986,7 @@ impl SessionView {
         self.sync_output(cx);
         self.sync_voice(cx);
         self.sync_plan_refresh_deferred(cx);
+        self.sync_plan_seed_deferred(cx);
     }
 
     /// Retry the cancel the user asked for while an unrelated request held
@@ -1088,7 +1090,7 @@ impl SessionView {
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.reset_plan_refresh();
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
@@ -1096,6 +1098,7 @@ impl SessionView {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
+                this.sync_plan_seed(cx);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
             }
         });
@@ -1225,6 +1228,7 @@ impl SessionView {
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
+        self.sync_plan_seed(cx);
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
@@ -1346,11 +1350,12 @@ impl SessionView {
     /// Re-read the model, thinking level and default after a profile apply
     /// or a model or thinking-level command.
     fn refresh_model(&mut self, cx: &mut Context<Self>) {
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
+                this.sync_plan_seed(cx);
             }
         });
         self.refresh_thinking_levels(cx);
@@ -1489,6 +1494,7 @@ impl SessionView {
             if this.report(result).is_some() {
                 this.models.current = Some(model);
                 this.models.provisional = Provisional::Off;
+                this.sync_plan_seed(cx);
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
                 this.request(json!({"type": "get_state"}), cx, |this, result, _| {

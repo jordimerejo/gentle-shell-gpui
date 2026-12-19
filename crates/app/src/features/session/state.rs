@@ -1187,6 +1187,18 @@ pub(in crate::features::session) mod desktop {
             self.subscription.can_refresh()
         }
 
+        /// Whether the one-shot seed may still be issued: the peer advertises
+        /// `get_subscription_usage`, has not refused it, and no seed ran yet.
+        pub(in crate::features::session) fn subscription_can_seed(&self) -> bool {
+            self.subscription.can_seed()
+        }
+
+        /// Whether the capabilities probe has not answered yet, so a seed
+        /// demand has to wait for the capabilities record.
+        pub(in crate::features::session) fn subscription_not_ready(&self) -> bool {
+            self.subscription.not_ready()
+        }
+
         /// Whether the one-shot seed already ran for this backend.
         pub(in crate::features::session) fn subscription_seeded(&self) -> bool {
             self.subscription.seeded()
@@ -3350,6 +3362,21 @@ pub(in crate::features::session) mod desktop {
             /// Whether the one-shot seed already ran for this backend.
             pub(in crate::features::session) fn seeded(&self) -> bool {
                 self.seeded
+            }
+
+            /// Whether the one-shot seed may still be issued: the peer offers
+            /// `get_subscription_usage`, has not refused it, and no seed ran.
+            pub(in crate::features::session) fn can_seed(&self) -> bool {
+                !self.seeded
+                    && !self.refused
+                    && self.capabilities.as_ref().is_some_and(|capabilities| {
+                        capabilities.supports(DesktopMethod::GetSubscriptionUsage)
+                    })
+            }
+
+            /// Whether the capabilities probe is still unanswered.
+            pub(in crate::features::session) fn not_ready(&self) -> bool {
+                self.capabilities.is_none()
             }
 
             /// Whether an advertised event populated providers before any seed.

@@ -360,6 +360,7 @@ impl SessionView {
         }
         self.sync_live(cx);
         self.sync_plan_refresh(cx);
+        self.sync_plan_seed_for_model(cx);
         self.sync_genui_live(cx);
         let tail = self.tail_rows();
         let header = HeaderKey {
