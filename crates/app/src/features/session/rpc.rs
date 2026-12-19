@@ -647,17 +647,46 @@ impl SessionView {
     }
 
     /// Ask the server for the whole-account subscription usage once (the Usage
-    /// screen opened). Idempotent: a later call is a no-op.
-    pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) {
+    /// screen opened). Idempotent: a later call is a no-op. Returns whether a
+    /// request actually went out.
+    pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) -> bool {
         let applied = self.desktop.subscription_seed();
+        let sent = !applied.sends.is_empty();
+        if sent {
+            self.plan_refresh
+                .note_request(cx.background_executor().now());
+        }
         self.send_desktop(applied.sends, cx);
+        sent
     }
 
     /// Refresh the whole-account subscription usage (the Usage screen's
     /// refresh button).
-    pub(crate) fn subscription_refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn subscription_refresh(&mut self, cx: &mut Context<Self>) -> bool {
         let applied = self.desktop.subscription_refresh();
+        let sent = !applied.sends.is_empty();
+        if sent {
+            self.plan_refresh
+                .note_request(cx.background_executor().now());
+            self.plan_refresh.clear_deferred();
+        }
         self.send_desktop(applied.sends, cx);
+        sent
+    }
+
+    /// Refresh only when the shared Desktop slot is free and the peer offers
+    /// the refresh method: automatic triggers and the plan card's refresh
+    /// control wait silently instead of colliding with another request.
+    pub(super) fn subscription_refresh_if_slot_free(&mut self, cx: &mut Context<Self>) -> bool {
+        let applied = self.desktop.subscription_refresh_if_slot_free();
+        let sent = !applied.sends.is_empty();
+        if sent {
+            self.plan_refresh
+                .note_request(cx.background_executor().now());
+            self.send_desktop(applied.sends, cx);
+            cx.notify();
+        }
+        sent
     }
 
     /// Reset the Gentle Desktop channel when the conversation changes on the
@@ -671,6 +700,7 @@ impl SessionView {
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
         self.desktop.reset();
+        self.reset_plan_refresh();
         self.voice_detach();
     }
 
@@ -857,13 +887,16 @@ impl SessionView {
                 self.apply_voice(applied, cx);
             }
         }
-        // Whichever request was dropped, the shared slot may be free for the
-        // next queued config request or screen read, review change or owed
-        // output read.
+        // A cancel that waited behind the dropped request goes first, then
+        // the next queued config request or screen read, review change or
+        // owed output read.
+        self.sync_deferred_cancel(cx);
         self.sync_config(cx);
         self.sync_review(cx);
         self.sync_output(cx);
         self.sync_voice(cx);
+        self.sync_plan_refresh_deferred(cx);
+        self.sync_plan_seed_deferred(cx);
     }
 
     /// Pi answered the outer prompt: hand the disposition to the slice that
@@ -947,10 +980,22 @@ impl SessionView {
                 self.apply_voice(applied, cx);
             }
         }
+        self.sync_deferred_cancel(cx);
         self.sync_config(cx);
         self.sync_review(cx);
         self.sync_output(cx);
         self.sync_voice(cx);
+        self.sync_plan_refresh_deferred(cx);
+        self.sync_plan_seed_deferred(cx);
+    }
+
+    /// Retry the cancel the user asked for while an unrelated request held
+    /// the shared Desktop slot.
+    pub(super) fn sync_deferred_cancel(&mut self, cx: &mut Context<Self>) {
+        let applied = self.desktop.supervision_pump_cancel();
+        if !applied.sends.is_empty() || applied.report.is_some() {
+            self.apply_supervision(applied, cx);
+        }
     }
 
     /// Pi's command list: what the `/` menu offers, and the discovery that
@@ -1043,8 +1088,9 @@ impl SessionView {
     }
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
+        self.reset_plan_refresh();
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
@@ -1052,6 +1098,7 @@ impl SessionView {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
+                this.sync_plan_seed(cx);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
             }
         });
@@ -1181,6 +1228,7 @@ impl SessionView {
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
+        self.sync_plan_seed(cx);
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
@@ -1302,11 +1350,12 @@ impl SessionView {
     /// Re-read the model, thinking level and default after a profile apply
     /// or a model or thinking-level command.
     fn refresh_model(&mut self, cx: &mut Context<Self>) {
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
+                this.sync_plan_seed(cx);
             }
         });
         self.refresh_thinking_levels(cx);
@@ -1445,6 +1494,7 @@ impl SessionView {
             if this.report(result).is_some() {
                 this.models.current = Some(model);
                 this.models.provisional = Provisional::Off;
+                this.sync_plan_seed(cx);
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
                 this.request(json!({"type": "get_state"}), cx, |this, result, _| {

@@ -554,6 +554,8 @@ impl SessionView {
             label.clone(),
             false,
         )
+        .pulse_icon(tally.running > 0)
+        .pulse_debug_selector(|| "jobs-chip-pulse".into())
         .selected(shown)
         .on_mouse_down(MouseButton::Left, {
             let open = open.clone();

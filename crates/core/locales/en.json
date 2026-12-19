@@ -1380,6 +1380,7 @@
   "session.agents.detail.error": "ERROR",
   "session.agents.usage.tokens": "Tokens",
   "session.agents.usage.reasoning": "Reasoning",
+  "session.agents.usage.breakdown_not_reported": "Token breakdown has not been reported yet.",
   "session.agents.unavailable": "unavailable",
   "session.agents.thread.dropped": "earlier items dropped",
   "session.agents.thread.not_shown": "earlier items not shown",

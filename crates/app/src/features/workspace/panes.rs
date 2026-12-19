@@ -413,6 +413,47 @@ impl Workspace {
         self.new_factory_pane_at(kind, target, &root, window, cx)
     }
 
+    /// A terminal pane in `target` on `backend`, even if new tabs would
+    /// default elsewhere.
+    pub(super) fn new_terminal_pane_on_backend(
+        &mut self,
+        target: PathBuf,
+        backend: gentle_core::backend::Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let item =
+            crate::app::integration::terminal_pane(target.clone(), Some(backend), window, cx);
+        let terminal = item
+            .view
+            .clone()
+            .downcast::<crate::features::terminal::TerminalView>()
+            .ok()?;
+        let id = self.register_built_pane(item, target, None, cx);
+        let subscription = cx.subscribe_in(
+            &terminal,
+            window,
+            move |this, _, event: &crate::features::terminal::TerminalEvent, window, cx| {
+                use crate::features::terminal::TerminalEvent;
+                match event {
+                    TerminalEvent::Exited => this.close_pane_now(id, window, cx),
+                    TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    TerminalEvent::TitleChanged => {}
+                    TerminalEvent::ShellWrote => {
+                        if this.focused_pane() == Some(id) {
+                            this.sync_sidebar_cwd(cx);
+                            this.sync_docked(window, cx);
+                        }
+                    }
+                }
+            },
+        );
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane._subscriptions.push(subscription);
+        }
+        Some(id)
+    }
+
     fn new_factory_pane_at(
         &mut self,
         kind: PaneKind,

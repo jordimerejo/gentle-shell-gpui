@@ -80,6 +80,7 @@ pub struct ActionButton {
     disabled: bool,
     loading: bool,
     icon: Option<Icon>,
+    icon_pulse: bool,
     label: Option<SharedString>,
     label_color: Option<Hsla>,
     tooltip: Option<SharedString>,
@@ -88,6 +89,7 @@ pub struct ActionButton {
     name: Option<SharedString>,
     on_click: Option<OnClick>,
     selector: Option<Selector>,
+    icon_pulse_selector: Option<Selector>,
 }
 
 impl ActionButton {
@@ -104,12 +106,14 @@ impl ActionButton {
             disabled: false,
             loading: false,
             icon: None,
+            icon_pulse: false,
             label: None,
             label_color: None,
             tooltip: None,
             name: None,
             on_click: None,
             selector: None,
+            icon_pulse_selector: None,
         }
     }
 
@@ -184,6 +188,20 @@ impl ActionButton {
 
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// Gently pulse the icon while the button reports live activity.
+    /// Reduced motion draws the plain icon instead.
+    pub fn pulse_icon(mut self, pulse: bool) -> Self {
+        self.icon_pulse = pulse;
+        self
+    }
+
+    /// Names the pulsing icon wrapper for view tests (a no-op in release builds);
+    /// drawn only while the pulse wrapper is.
+    pub fn pulse_debug_selector(mut self, selector: impl FnOnce() -> String + 'static) -> Self {
+        self.icon_pulse_selector = Some(Box::new(selector));
         self
     }
 
@@ -287,7 +305,7 @@ fn lift(color: Hsla, alpha: f32, y: f32, blur: f32) -> BoxShadow {
 }
 
 impl RenderOnce for ActionButton {
-    fn render(mut self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(mut self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         // The caller's styles win over the look below, as the kit's do.
         let caller = std::mem::take(self.base.style());
         let accent = ui::accent();
@@ -320,6 +338,8 @@ impl RenderOnce for ActionButton {
             .or_else(|| tooltip.clone());
         let on_click = self.on_click.clone();
         let selector = self.selector;
+        let icon_pulse = self.icon_pulse && !cx.reduce_motion();
+        let icon_pulse_selector = self.icon_pulse_selector;
 
         self.base
             .role(Role::Button)
@@ -429,7 +449,18 @@ impl RenderOnce for ActionButton {
                             d.child(Spinner::new().xsmall().color(icon_color))
                         } else {
                             d.when_some(self.icon, |d, icon| {
-                                d.child(icon.xsmall().text_color(icon_color))
+                                let icon = icon.xsmall().text_color(icon_color);
+                                if icon_pulse {
+                                    d.child(ui::pulse(
+                                        div()
+                                            .when_some(icon_pulse_selector, |d, selector| {
+                                                d.debug_selector(selector)
+                                            })
+                                            .child(icon),
+                                    ))
+                                } else {
+                                    d.child(icon)
+                                }
                             })
                         }
                     })
@@ -450,11 +481,15 @@ impl RenderOnce for ActionButton {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
     use gpui_kit::assets::IconName;
     use gpui_kit::component::{Icon, Selectable as _};
     use gpui_kit::{
-        Context, IntoElement, KeyBinding, ParentElement as _, Render, TestAppContext, Window,
-        actions, div,
+        Context, IntoElement, KeyBinding, Modifiers, ParentElement as _, Render, TestAppContext,
+        Window, actions, div, px,
     };
     use serde_json::{Value, json};
 
@@ -552,5 +587,256 @@ mod tests {
         );
         assert_eq!(aria("off")["label"], "Git");
         assert_eq!(aria("off").get("toggled"), None);
+    }
+
+    struct PulseOptions {
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for PulseOptions {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let opt_in_clicks = self.clicks.clone();
+            let loading_clicks = self.clicks.clone();
+            div()
+                .child(
+                    ActionButton::new("default")
+                        .label("Default")
+                        .icon(Icon::new(IconName::Command))
+                        .pulse_debug_selector(|| "pulse-default".into()),
+                )
+                .child(
+                    ActionButton::new("off")
+                        .label("Off")
+                        .icon(Icon::new(IconName::Command))
+                        .pulse_icon(false)
+                        .pulse_debug_selector(|| "pulse-off".into()),
+                )
+                .child(
+                    ActionButton::new("opt-in")
+                        .label("Live")
+                        .icon(Icon::new(IconName::Command))
+                        .pulse_icon(true)
+                        .pulse_debug_selector(|| "pulse-opt-in".into())
+                        .debug_selector(|| "opt-in-button".into())
+                        .on_click(move |_, _, _| {
+                            opt_in_clicks.set(opt_in_clicks.get() + 1);
+                        }),
+                )
+                .child(
+                    ActionButton::new("loading")
+                        .label("Loading")
+                        .icon(Icon::new(IconName::Command))
+                        .pulse_icon(true)
+                        .loading(true)
+                        .pulse_debug_selector(|| "pulse-loading".into())
+                        .debug_selector(|| "loading-button".into())
+                        .on_click(move |_, _, _| {
+                            loading_clicks.set(loading_clicks.get() + 1);
+                        }),
+                )
+        }
+    }
+
+    /// The icon stays still by default; only `pulse_icon(true)` wraps it in
+    /// `ui::pulse`, and loading replaces the icon (and its pulse) with the
+    /// spinner while clicks wait.
+    #[gpui::test]
+    fn action_button_pulses_only_when_opted_in_and_loading_wins(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let clicks = Rc::new(Cell::new(0));
+        let host = PulseOptions {
+            clicks: clicks.clone(),
+        };
+        let (_, cx) = cx.add_window_view(move |_, _| host);
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("pulse-default").is_none(),
+            "a button does not pulse unless it opts in"
+        );
+        assert!(
+            cx.debug_bounds("pulse-off").is_none(),
+            "pulse_icon(false) stays still"
+        );
+        let opt_in = cx.debug_bounds("opt-in-button").expect("opt-in drawn");
+        let pulse = cx
+            .debug_bounds("pulse-opt-in")
+            .expect("pulse_icon(true) wraps the icon in ui::pulse");
+        assert!(pulse.size.width > px(0.) && pulse.size.height > px(0.));
+
+        let loading = cx
+            .debug_bounds("loading-button")
+            .expect("loading button drawn");
+        assert!(
+            cx.debug_bounds("pulse-loading").is_none(),
+            "loading takes the icon's place instead of pulsing it"
+        );
+        assert!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+            "the loading spinner keeps its repeating animation"
+        );
+        cx.run_until_parked();
+        cx.simulate_click(opt_in.center(), Modifiers::none());
+        assert_eq!(clicks.get(), 1, "an interactive button runs its handler");
+        cx.simulate_click(loading.center(), Modifiers::none());
+        assert_eq!(clicks.get(), 1, "a loading button waits instead of firing");
+    }
+
+    struct PulseHost {
+        pulse: bool,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl PulseHost {
+        fn new(pulse: bool) -> (Self, Rc<Cell<usize>>) {
+            let renders = Rc::new(Cell::new(0));
+            (
+                Self {
+                    pulse,
+                    renders: renders.clone(),
+                },
+                renders,
+            )
+        }
+    }
+
+    impl Render for PulseHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().child(
+                ActionButton::new("pulse")
+                    .label("Jobs")
+                    .icon(Icon::new(IconName::Command))
+                    .pulse_icon(self.pulse)
+                    .pulse_debug_selector(|| "pulse-icon".into())
+                    .debug_selector(|| "pulse-button".into()),
+            )
+        }
+    }
+
+    /// A live button pulses and goes back to a plain icon when activity ends.
+    #[gpui::test]
+    fn action_button_pulse_follows_live_activity_to_idle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, _renders) = PulseHost::new(true);
+        let (view, cx) = cx.add_window_view(move |_, _| host);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pulse-button").is_some());
+        assert!(
+            cx.debug_bounds("pulse-icon").is_some(),
+            "live activity pulses"
+        );
+
+        view.update(cx, |host, cx| {
+            host.pulse = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pulse-button").is_some());
+        assert!(
+            cx.debug_bounds("pulse-icon").is_none(),
+            "going idle removes the pulse wrapper"
+        );
+
+        view.update(cx, |host, cx| {
+            host.pulse = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("pulse-icon").is_some(),
+            "new activity pulses again"
+        );
+    }
+
+    /// A live pulse asks the view for another frame, then stops asking once
+    /// activity ends. `request_frame_from` spaces frames with a wall-clock
+    /// check, so let that much real time pass before firing its test timer.
+    #[gpui::test]
+    fn action_button_pulse_schedules_frames_and_stops_when_idle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, renders) = PulseHost::new(true);
+        let (view, cx) = cx.add_window_view(move |_, _| host);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pulse-icon").is_some());
+        assert!(
+            cx.dispatcher.scheduler().has_pending_tasks(),
+            "a live pulse schedules its next frame"
+        );
+
+        std::thread::sleep(Duration::from_millis(40));
+        let before = renders.get();
+        assert!(cx.dispatcher.advance_clock_to_next_timer());
+        cx.run_until_parked();
+        assert!(
+            renders.get() > before,
+            "the scheduled frame redraws the view"
+        );
+        assert!(
+            cx.dispatcher.scheduler().has_pending_tasks(),
+            "the redraw schedules the following frame"
+        );
+
+        view.update(cx, |host, cx| {
+            host.pulse = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pulse-icon").is_none());
+
+        // Let the frame owed by the old live state run; none follows it.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(cx.dispatcher.advance_clock_to_next_timer());
+        cx.run_until_parked();
+        let settled = renders.get();
+        assert!(
+            !cx.dispatcher.scheduler().has_pending_tasks(),
+            "an idle pulse asks for no more frames"
+        );
+        cx.dispatcher.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), settled, "no redraw once idle");
+    }
+
+    /// Reduced motion renders the plain icon: no pulse wrapper across
+    /// unrelated redraws, and no scheduled frame.
+    #[gpui::test]
+    fn reduced_motion_keeps_the_pulse_wrapper_absent_and_requests_no_frames(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (host, renders) = PulseHost::new(true);
+        let (view, cx) = cx.add_window_view(move |_, _| host);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pulse-button").is_some());
+        assert!(
+            cx.debug_bounds("pulse-icon").is_none(),
+            "reduced motion never wraps the icon in ui::pulse"
+        );
+        for _ in 0..2 {
+            let before = renders.get();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert!(renders.get() > before, "an unrelated redraw rendered");
+            assert!(
+                cx.debug_bounds("pulse-icon").is_none(),
+                "unrelated redraws keep the pulse wrapper absent"
+            );
+        }
+        let settled = renders.get();
+        assert!(
+            !cx.dispatcher.scheduler().has_pending_tasks(),
+            "reduced motion asks for no frame"
+        );
+        cx.dispatcher.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            renders.get(),
+            settled,
+            "reduced motion never redraws on a timer"
+        );
     }
 }

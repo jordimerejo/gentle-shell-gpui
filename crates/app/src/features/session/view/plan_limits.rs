@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
@@ -29,8 +29,6 @@ use crate::shared::ui;
 /// An older Shell keeps its windows out of Desktop RPC: the popover says so
 /// instead of inventing rows.
 const LEGACY_KEY: &str = "session.plan.legacy";
-/// How often a hidden plan-limits chip asks for the usage again.
-const PLAN_SEED_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// A Shell that offers the methods but has not reported windows yet.
 const NO_DATA_KEY: &str = "session.plan.no_data";
 
@@ -272,9 +270,9 @@ impl SessionView {
     /// toned by the shared 80/95 thresholds. With several, the trigger shows
     /// the most pressing and how many more there are (not when `compact`);
     /// the card lists them all. While it has nothing to show and the session
-    /// has a model, it asks for the subscription usage itself — outside the
-    /// render pass, at most once per [`PLAN_SEED_EVERY`] (seeding is
-    /// idempotent, like the Usage screen's).
+    /// has a model, it schedules the seed check outside the render pass; the
+    /// policy in `plan_refresh` decides whether a request goes out, coalesces
+    /// a demand behind an unrelated busy slot and throttles sent seeds.
     pub(super) fn render_plan_limits_chip(
         &self,
         legacy_chips_shown: bool,
@@ -293,8 +291,8 @@ impl SessionView {
         );
         let Some(chip) = chip else {
             // Hidden without data, so its card can't open to ask for it: once
-            // the session has a model, ask here (seeding is idempotent and a
-            // no-op on Shells without the method), throttled.
+            // the session has a model, schedule the seed check (seeding is
+            // idempotent and a no-op on Shells without the method).
             if self.models.current.is_some() {
                 self.ask_plan_usage(cx);
             }
@@ -398,13 +396,18 @@ impl SessionView {
         };
         let weak_open = weak.clone();
         let weak_see_all = weak.clone();
+        let weak_refresh = weak.clone();
         let see_all_label = language::text(cx, "session.plan.see_all");
-        let see_all: ChipHeaderAction = Box::new(
+        let refresh_label = language::text(cx, "usage.refresh");
+        let show_refresh = snapshot.can_refresh;
+        let refreshing = snapshot.pending;
+        let actions: ChipHeaderAction = Box::new(
             move |_window: &mut Window, cx: &mut Context<PopoverState>| {
-                // Header, right side: "See all →" opens Usage & stats and
-                // closes the card (text only, no icon).
+                // Header, right side: the small refresh control (when the
+                // Shell offers it) beside "See all →", which opens Usage &
+                // stats and closes the card (text only, no icon).
                 let weak = weak_see_all.clone();
-                ActionButton::new("plan-see-all")
+                let see_all = ActionButton::new("plan-see-all")
                     .ghost()
                     .xsmall()
                     .label(see_all_label.clone())
@@ -415,7 +418,28 @@ impl SessionView {
                                 gentle_core::commands::Screen::Usage,
                             ))
                         });
-                    }))
+                    }));
+                if !show_refresh {
+                    return see_all.into_any_element();
+                }
+                let weak = weak_refresh.clone();
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        ActionButton::new("plan-refresh")
+                            .debug_selector(|| "plan-refresh".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .tooltip(refresh_label.clone())
+                            .loading(refreshing)
+                            .on_click(cx.listener(move |_state, _, _, cx| {
+                                let _ = weak
+                                    .update(cx, |this, cx| this.refresh_plan_usage_manually(cx));
+                            })),
+                    )
+                    .child(see_all)
                     .into_any_element()
             },
         );
@@ -423,37 +447,55 @@ impl SessionView {
             chip_popover(
                 ChipPopoverOptions::new("plan-limits", IconName::Gauge, color, label)
                     .title(title)
-                    .action(see_all),
+                    .action(actions),
                 body,
             )
             .on_open_change(move |open, _, cx| {
                 if *open {
-                    let _ = weak_open.update(cx, |this, cx| this.subscription_seed(cx));
+                    let _ = weak_open.update(cx, |this, cx| this.plan_indicator_opened(cx));
                 }
             }),
         )
     }
 
-    /// Ask for the subscription usage outside the render pass, at most once
-    /// per [`PLAN_SEED_EVERY`] while the chip has nothing to show.
+    /// Whether the plan chip has nothing to show for this session right now,
+    /// which is when the one-shot seed is wanted.
+    pub(in crate::features::session) fn plan_chip_hidden(&self, cx: &App) -> bool {
+        let snapshot = self.subscription_snapshot(cx);
+        plan_chip(
+            &snapshot.providers,
+            snapshot.legacy,
+            false,
+            &self.extension.rate_limits,
+            &self.usage_scope(),
+            *self.local_offset.get_or_init(local_offset_secs),
+            now_ms(),
+        )
+        .is_none()
+    }
+
+    /// Schedule the seed check outside the render pass while the chip has
+    /// nothing to show. The policy in `plan_refresh` decides whether a request
+    /// goes out, coalesces one demand behind an unrelated busy slot and marks
+    /// the throttle only when a Get was actually sent.
     fn ask_plan_usage(&self, cx: &mut Context<Self>) {
         // Asking a sleeping session starts its agent: this is the tab asking
         // on its own, so it waits for the session to be awake (`sleep.rs`).
         if !self.asks_on_its_own() {
             return;
         }
-        let now = std::time::Instant::now();
-        if self
-            .plan_seed_asked
-            .get()
-            .is_some_and(|last| now.duration_since(last) < PLAN_SEED_EVERY)
+        if self.plan_refresh.seed_deferred()
+            || self.desktop.subscription_request_busy()
+            || self.desktop.subscription_seeded()
+            || (!self.desktop.subscription_can_seed() && !self.desktop.subscription_not_ready())
         {
             return;
         }
-        self.plan_seed_asked.set(Some(now));
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let _ = weak.update(cx, |this, cx| this.subscription_seed(cx));
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_plan_seed(cx);
+            });
         });
     }
 }
@@ -893,5 +935,130 @@ mod tests {
             .expect("structured windows keep the chip");
         assert_eq!(chip.percent, 42);
         assert_eq!(chip.fallback_line, None);
+    }
+
+    /// The plan indicator carries its own small refresh action, so refreshing
+    /// does not require opening Usage through "See all".
+    #[gpui_kit::test]
+    fn composer_plan_card_offers_a_small_refresh(cx: &mut gpui_kit::TestAppContext) {
+        use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+        use pi_rpc::{UiMethod, UiRequest};
+        use serde_json::json;
+
+        use crate::features::session::SessionView;
+
+        fn record(value: serde_json::Value) -> UiRequest {
+            UiRequest {
+                id: "ui".into(),
+                timeout: None,
+                method: UiMethod::SetWidget {
+                    key: WIDGET_KEY.into(),
+                    lines: Some(vec![value.to_string()]),
+                    placement: None,
+                },
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            let (session, _incoming) = pi_rpc::remote::RemoteSession::new("plan-ui");
+            view.backend.status = crate::features::session::state::BackendStatus::Ready(
+                crate::features::session::state::Link::Remote(session),
+            );
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view.models.current = crate::features::session::state::ModelInfo::parse(&json!({
+                "id": "claude-sonnet-4",
+                "name": "Claude",
+                "provider": "anthropic",
+                "contextWindow": 200000
+            }));
+            let _ = view.desktop.ready(true);
+            view.desktop.ui(&record(json!({
+                "schema": SCHEMA,
+                "kind": "response",
+                "requestId": "desktop-1",
+                "ok": true,
+                "data": {
+                    "schema": SCHEMA,
+                    "command": PROMPT_COMMAND,
+                    "widget": WIDGET_KEY,
+                    "methods": [
+                        "capabilities",
+                        "get_snapshot",
+                        "get_subscription_usage",
+                        "refresh_subscription_usage"
+                    ],
+                    "events": ["rate_limit"],
+                },
+            })));
+            view.desktop.ui(&record(json!({
+                "schema": SCHEMA,
+                "kind": "response",
+                "requestId": "desktop-2",
+                "ok": true,
+                "data": {"schema": SCHEMA, "sequence": 1, "state": {}},
+            })));
+            let seeded = view.desktop.subscription_seed();
+            let id = seeded.sends[0].request.request_id().to_string();
+            view.desktop.subscription_apply(&record(json!({
+                "schema": SCHEMA,
+                "kind": "response",
+                "requestId": id,
+                "ok": true,
+                "data": {"providers": [{
+                    "provider": "claude",
+                    "status": "ok",
+                    "fetchedAt": 1762400000000u64,
+                    "plan": "pro",
+                    "limits": [{
+                        "name": "prompts",
+                        "limitReached": false,
+                        "windows": [
+                            {"label": "5h", "usedPercent": 42.0, "windowSeconds": 18000, "resetAt": null}
+                        ]
+                    }]
+                }]},
+            })));
+            view
+        });
+        let opened_at = view.update(cx, |view, cx| {
+            let now = cx.background_executor().now();
+            view.plan_refresh.note_request(now);
+            now
+        });
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("plan-limits-chip")
+            .expect("the plan chip is drawn");
+        cx.simulate_click(chip.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("plan-limits-card").is_some(),
+            "the plan card is open"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.plan_refresh.last()),
+            Some(opened_at),
+            "opening the card does not refresh recent data"
+        );
+        let refresh = cx
+            .debug_bounds("plan-refresh")
+            .expect("the card has a small refresh action");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        let clicked_at = view.update(cx, |_, cx| cx.background_executor().now());
+        cx.simulate_click(refresh.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.plan_refresh.last()),
+            Some(clicked_at),
+            "pressing refresh asks at once, on the fake clock"
+        );
     }
 }

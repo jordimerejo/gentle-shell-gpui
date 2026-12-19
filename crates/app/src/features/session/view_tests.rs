@@ -2,6 +2,7 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod agent_usage;
 mod conversation_only;
 mod remote_profiles;
 mod remote_resume;
@@ -1076,6 +1077,7 @@ fn the_agents_window_thread_follows_the_end(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_jobs_chip_shows_the_running_count_after_helpers(cx: &mut TestAppContext) {
     let (view, cx) = three_jobs(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
     assert!(drawn(cx, "jobs-chip"));
     let tally = view.read_with(cx, |view, _| view.job_tally());
     assert_eq!(
@@ -1089,6 +1091,42 @@ fn the_jobs_chip_shows_the_running_count_after_helpers(cx: &mut TestAppContext) 
     let helpers = cx.debug_bounds("helpers-chip").expect("helpers drawn");
     let jobs = cx.debug_bounds("jobs-chip").expect("jobs drawn");
     assert!(jobs.left() > helpers.left(), "jobs follows helpers");
+    assert!(
+        drawn(cx, "jobs-chip-pulse"),
+        "running job pulses the chip icon"
+    );
+}
+
+#[gpui::test]
+fn the_jobs_chip_stays_still_when_no_job_runs(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    seed_jobs(
+        &view,
+        &[],
+        json!([{"id": "job-done", "label": "cargo test", "status": "exited",
+                "startedAt": 1, "endedAt": 2, "exitCode": 0}]),
+        cx,
+    );
+    view.update(cx, |_, cx| cx.notify());
+    assert!(drawn(cx, "jobs-chip"));
+    assert!(!drawn(cx, "jobs-chip-pulse"), "idle jobs chip stays still");
+}
+
+#[gpui::test]
+fn the_jobs_chip_stays_still_under_reduced_motion(cx: &mut TestAppContext) {
+    let (view, cx) = three_jobs(cx);
+    assert!(drawn(cx, "jobs-chip"));
+    assert!(
+        !drawn(cx, "jobs-chip-pulse"),
+        "reduced motion keeps the running Jobs icon still"
+    );
+    view.update(cx, |_, cx| cx.notify());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("jobs-chip").is_some());
+    assert!(
+        cx.debug_bounds("jobs-chip-pulse").is_none(),
+        "an unrelated redraw still does not wrap it in ui::pulse"
+    );
 }
 
 #[gpui::test]
@@ -6088,6 +6126,19 @@ fn native_pi_screens_are_visible_and_open_from_the_slash_menu(cx: &mut TestAppCo
     );
 }
 
+/// The composer exposes Profiles beside its model and effort controls.
+#[gpui::test]
+fn composer_profiles_button_opens_profiles_screen(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(&[], cx);
+    let at = bounds(cx, "composer-profiles-button").center();
+
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(tab.opened(), vec![Screen::Profiles]);
+}
+
 /// Searching and selecting history restores a prompt without sending it.
 #[gpui::test]
 fn history_picker_searches_this_tab_and_recalls_without_sending(cx: &mut TestAppContext) {
@@ -9079,5 +9130,274 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
     assert!(
         view.read_with(cx, |view, _| !view.live.model_picker),
         "its own Esc closes it"
+    );
+}
+
+/// A session in a sized pane, with a model, effort, usage and a Profiles
+/// listener, so the composer draws its full control row.
+struct ComposerFixture {
+    root: Entity<SizedSession>,
+    session: Entity<SessionView>,
+    opened: Rc<RefCell<Vec<Screen>>>,
+    _opened: Subscription,
+}
+
+fn composer_fixture(cx: &mut TestAppContext) -> (ComposerFixture, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.enable_test_composer(cx);
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view.usage.cost = 0.13;
+            view.models.current = super::state::ModelInfo::parse(&json!({
+                "id": "anthropic/claude-sonnet-4",
+                "name": "Claude Sonnet 4",
+                "provider": "anthropic",
+                "contextWindow": 200000,
+                "reasoning": true,
+                "cost": {"input": 3.0, "output": 15.0}
+            }));
+            view.models.available = vec![view.models.current.clone().unwrap()];
+            view
+        });
+        SizedSession {
+            session,
+            width: 1400.,
+        }
+    });
+    let session = root.read_with(cx, |root, _| root.session.clone());
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    let _opened = cx.cx.update(|cx| {
+        cx.subscribe(&session, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::OpenScreen(screen) = event {
+                seen.borrow_mut().push(*screen);
+            }
+        })
+    });
+    cx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+    (
+        ComposerFixture {
+            root,
+            session,
+            opened,
+            _opened,
+        },
+        cx,
+    )
+}
+
+fn composer_pane_width(fixture: &ComposerFixture, cx: &mut VisualTestContext, width: f32) {
+    fixture.root.update(cx, |root, cx| {
+        root.width = width;
+        root.session.update(cx, |view, cx| {
+            view.pane_width.set(width);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Every control in the composer is drawn, entirely inside the pane, and
+/// its center click reaches its action.
+fn assert_composer_reachable(fixture: &ComposerFixture, cx: &mut VisualTestContext, context: &str) {
+    let pane = bounds(cx, super::view::DROP_TARGET);
+    let check_bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+        let b = bounds(cx, selector);
+        assert!(
+            b.size.width > px(0.) && b.size.height > px(0.),
+            "{context}: {selector} is empty: {b:?}"
+        );
+        assert!(
+            b.left() >= pane.left()
+                && b.right() <= pane.right()
+                && b.top() >= pane.top()
+                && b.bottom() <= pane.bottom(),
+            "{context}: {selector} leaves the pane {pane:?}: {b:?}"
+        );
+        b
+    };
+
+    let model = check_bounds(cx, "composer-model-picker");
+    let profiles = check_bounds(cx, "composer-profiles-button");
+    let attach = check_bounds(cx, "composer-attach");
+    check_bounds(cx, "composer-action");
+    let ring = check_bounds(cx, "context-ring");
+
+    // The model picker opens and closes from its visible center.
+    cx.simulate_click(model.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .session
+            .read_with(cx, |view, _| view.live.model_picker),
+        "{context}: model picker did not open"
+    );
+    cx.simulate_click(model.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .session
+            .read_with(cx, |view, _| !view.live.model_picker),
+        "{context}: model picker did not close"
+    );
+
+    // Profiles opens from its visible center.
+    fixture.opened.borrow_mut().clear();
+    cx.simulate_click(profiles.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        fixture.opened.borrow().as_slice(),
+        [Screen::Profiles],
+        "{context}: Profiles did not open"
+    );
+
+    // Attach asks for a path.
+    cx.simulate_click(attach.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.did_prompt_for_paths(),
+        "{context}: attach did not ask for a path"
+    );
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    // The context ring opens its details.
+    cx.simulate_click(ring.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        drawn(cx, "context-compact-control"),
+        "{context}: context ring did not open"
+    );
+    fixture.session.update(cx, |view, cx| {
+        view.usage.context_details_open = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Send is enabled with text and sends it.
+    fixture.session.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.set_value("hello", window, cx);
+        });
+        cx.notify();
+    });
+    composer_pane_width(fixture, cx, f32::from(pane.size.width));
+    let action = bounds(cx, "composer-action");
+    cx.simulate_click(action.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .session
+            .read_with(cx, |view, cx| view.composer.read(cx).value().is_empty()),
+        "{context}: send did not clear the composer"
+    );
+    fixture.session.update_in(cx, |view, _, cx| {
+        view.live.pending = None;
+        view.live.stopping = None;
+        view.transcript.running = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // While the agent runs, Stop is reachable and stops the turn.
+    fixture.session.update_in(cx, |view, _, cx| {
+        view.transcript.running = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let _ = check_bounds(cx, "composer-model-picker");
+    let _ = check_bounds(cx, "composer-profiles-button");
+    let _ = check_bounds(cx, "composer-attach");
+    let stop = check_bounds(cx, "composer-action");
+    cx.simulate_click(stop.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .session
+            .read_with(cx, |view, _| view.live.stopping.is_some()),
+        "{context}: Stop did not stop the turn"
+    );
+    fixture.session.update_in(cx, |view, _, cx| {
+        view.live.pending = None;
+        view.live.stopping = None;
+        view.transcript.running = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Narrow and split-equivalent panes keep Profiles, the model picker and
+/// the composer's essential actions reachable at 80, 100 and 150 % interface
+/// size (in every input style).
+#[gpui::test]
+fn composer_controls_stay_reachable_in_narrow_and_split_panes(cx: &mut TestAppContext) {
+    use gentle_core::input_style::InputStyle;
+
+    let (fixture, cx) = composer_fixture(cx);
+    for style in InputStyle::ALL {
+        cx.update(|_, cx| super::input_style::set_test_style(style, cx));
+        for scale in [0.8, 1.0, 1.5] {
+            cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+            for width in [320., 480.] {
+                composer_pane_width(&fixture, cx, width);
+                let context = format!("{style:?} at {:.0}% in {width}px", scale * 100.);
+                assert_composer_reachable(&fixture, cx, &context);
+            }
+        }
+    }
+}
+
+/// Wide panes keep the same controls reachable at 80, 100 and 150 %.
+#[gpui::test]
+fn composer_controls_stay_reachable_in_wide_panes(cx: &mut TestAppContext) {
+    use gentle_core::input_style::InputStyle;
+
+    let (fixture, cx) = composer_fixture(cx);
+    for style in InputStyle::ALL {
+        cx.update(|_, cx| super::input_style::set_test_style(style, cx));
+        for scale in [0.8, 1.0, 1.5] {
+            cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+            composer_pane_width(&fixture, cx, 1400.);
+            let context = format!("{style:?} at {:.0}% in 1400px", scale * 100.);
+            assert_composer_reachable(&fixture, cx, &context);
+        }
+    }
+}
+
+/// Above the tiny breakpoint the Prompt status strip keeps its decorative
+/// glyph and the Bar's Stop button keeps its word and key.
+#[gpui::test]
+fn composer_wide_chrome_keeps_prompt_glyph_and_bar_stop_label(cx: &mut TestAppContext) {
+    use gentle_core::input_style::InputStyle;
+
+    let (fixture, cx) = composer_fixture(cx);
+    for scale in [0.8, 1.0, 1.5] {
+        cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+        cx.update(|_, cx| super::input_style::set_test_style(InputStyle::Prompt, cx));
+        composer_pane_width(&fixture, cx, 1400.);
+        assert!(
+            drawn(cx, "composer-prompt-glyph"),
+            "Prompt glyph at {:.0}%",
+            scale * 100.
+        );
+    }
+    cx.update(|window, _| window.set_rem_size(px(16.)));
+    cx.update(|_, cx| super::input_style::set_test_style(InputStyle::Bar, cx));
+    fixture.session.update_in(cx, |view, _, cx| {
+        view.transcript.running = true;
+        cx.notify();
+    });
+    composer_pane_width(&fixture, cx, 1400.);
+    assert!(
+        drawn(cx, "composer-stop-label"),
+        "Bar Stop keeps its word above TINY"
     );
 }
